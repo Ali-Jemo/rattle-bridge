@@ -19,7 +19,7 @@ jobs:
       - name: Install Rust stable toolchain (with bare-metal x86_64-unknown-none target)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-none
+          targets: x86_64-unknown-none, wasm32-unknown-unknown
 
       - name: Run full workspace unit & E2E tests (11 crates)
         run: cargo test --workspace --verbose
@@ -55,10 +55,16 @@ jobs:
         run: |
           cargo run --bin rbridge -- convert examples/verified-math/src/lib.rt --to rust --out /tmp/out-kernel-rust
           rustc --crate-type lib --edition 2021 /tmp/out-kernel-rust/src/lib.rs -o /tmp/libverified_math.rlib
-          rustc --target x86_64-unknown-none --crate-type lib --edition 2021 /tmp/out-kernel-rust/src/lib.rs -o /tmp/libverified_math_baremetal.rlib
+          rustc --target x86_64-unknown-none -D warnings --crate-type lib --edition 2021 /tmp/out-kernel-rust/src/lib.rs -o /tmp/libverified_math_baremetal.rlib
 
       - name: Smoke-test content-addressed cache hit/miss
         run: |
           cargo run --bin rbridge -- convert examples/kernel-allocator/src/lib.rs --to rattle --cache /tmp/rb-cache --out /tmp/out-cached-1
           cargo run --bin rbridge -- convert examples/kernel-allocator/src/lib.rs --to rattle --cache /tmp/rb-cache --out /tmp/out-cached-2
           cargo run --bin rbridge -- cache-stats /tmp/rb-cache
+
+      - name: Build rb-wasm (wasm32-unknown-unknown) & run Node.js WASM verification suite
+        run: |
+          cargo build -p rb-wasm --target wasm32-unknown-unknown --release
+          cp target/wasm32-unknown-unknown/release/rb_wasm.wasm lab/rattle_bridge.wasm
+          node lab/test_wasm.js

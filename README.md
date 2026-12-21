@@ -1,4 +1,4 @@
-# RattleBridge (`rbridge`) v0.5.0
+# RattleBridge (`rbridge`) v0.6.0
 
 **Unified Bidirectional Language Infrastructure between Rust (`#![no_std]` / OS Kernels) and Anthropic's Rattle (`anthropics/rattle`).**
 
@@ -10,7 +10,7 @@ RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure wi
 
 ---
 
-## Workspace Crates (`v0.5.0` — 11 Crates, 0 External Dependencies)
+## Workspace Crates (`v0.6.0` — 12 Crates, 0 External Dependencies)
 
 | Crate / Folder | Responsibility |
 |---|---|
@@ -25,6 +25,7 @@ RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure wi
 | `crates/rb-verifier` | Bidirectional RBIR interpreter (`Rust <-> Rattle`) supporting scalars, structs, arrays, tuples & `impl` methods (`rbridge verify`) |
 | `crates/rattle-core-rs` | Zero-cost `#![no_std]` Rust runtime (`Slot<T>`, `Seen<T>`, `MaybeNan<T>`, `Simd<T, N>`) |
 | `crates/rb-cli` | `rbridge` CLI (`convert`, `convert-project`, `verify`, `inspect`, `audit`, `init`, `cache-stats`) |
+| `crates/rb-wasm` | Zero-dependency `wasm32-unknown-unknown` C-ABI engine exposing the real Rust compiler & verifier to browsers and Node.js (`lab/rattle_bridge.wasm`) |
 | `lab/` | Interactive Browser Compiler Lab (`index.html`, `engine.js`, 24-test `test_suite.js`, GitHub Pages workflow) |
 | `compatibility/rrcl` | Native Rattle Rust Compatibility Library (`BUILD.bazel` + `src/lib.rt`) |
 
@@ -33,7 +34,7 @@ RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure wi
 ## Quick Start
 
 ```bash
-# Run all 11-crate Rust unit & E2E tests
+# Run all 12-crate Rust unit & E2E tests
 cargo test --workspace
 
 # Run the 24-test Lab verification & differential suite (Node.js)

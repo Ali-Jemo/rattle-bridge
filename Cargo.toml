@@ -12,9 +12,10 @@ members = [
     "crates/rb-verifier",
     "crates/rattle-core-rs",
     "crates/rb-cli",
+    "crates/rb-wasm",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"

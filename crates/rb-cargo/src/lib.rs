@@ -14,7 +14,7 @@ use rb_ir::OverflowBehavior;
 use rb_lowering::{
     ConstantFoldingPass, DeadCodeEliminationPass, IfLetLoweringPass, IncludeBytesMaterializerPass,
     MonomorphizationPass, OverflowPolicyPass, OwnershipLoweringPass, PackedStructLoweringPass,
-    StaticMutLoweringPass, TargetKind, TryOperatorLoweringPass, TypeNormalizationPass,
+    StaticMutLoweringPass, TargetKind, TryOperatorLoweringPass, TypeNormalizationPass, TypeResolutionPass,
     UnionLoweringPass,
 };
 use rb_rattle_frontend::RattleFrontend;
@@ -246,6 +246,7 @@ pub fn convert_project(
         // Run configured lowering passes
         let mut passes: Vec<Box<dyn CompilerPass>> = Vec::new();
         passes.push(Box::new(IncludeBytesMaterializerPass::new(parent_dir)));
+        passes.push(Box::new(TypeResolutionPass));
         if !opts.to_rust && opts.lower_packed {
             passes.push(Box::new(PackedStructLoweringPass));
             passes.push(Box::new(UnionLoweringPass));

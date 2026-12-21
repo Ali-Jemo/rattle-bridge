@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "lab/**"
+      - "crates/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -26,6 +27,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Install Rust stable with wasm32-unknown-unknown
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build unified Rust WebAssembly Lab engine (rb-wasm)
+        run: |
+          cargo build -p rb-wasm --target wasm32-unknown-unknown --release
+          cp target/wasm32-unknown-unknown/release/rb_wasm.wasm lab/rattle_bridge.wasm
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload lab/ artifact

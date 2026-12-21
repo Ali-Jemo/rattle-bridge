@@ -1672,7 +1672,10 @@ impl ContractSynthesisPass {
     fn scan_expr(
         expr: &Expr,
         param_names: &HashSet<String>,
+        array_lens: &HashMap<String, usize>,
         nonzero_params: &mut Vec<String>,
+        shift_params: &mut Vec<String>,
+        index_bounds: &mut Vec<(String, usize)>,
         has_loop: &mut bool,
     ) {
         match expr {
@@ -1684,32 +1687,53 @@ impl ContractSynthesisPass {
                         }
                     }
                 }
-                Self::scan_expr(left, param_names, nonzero_params, has_loop);
-                Self::scan_expr(right, param_names, nonzero_params, has_loop);
+                if matches!(op, BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight) {
+                    if let Expr::Var(ref name) = **right {
+                        if param_names.contains(name) && !shift_params.contains(name) {
+                            shift_params.push(name.clone());
+                        }
+                    }
+                }
+                Self::scan_expr(left, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
+                Self::scan_expr(right, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
             }
-            Expr::Unary { operand, .. } => Self::scan_expr(operand, param_names, nonzero_params, has_loop),
-            Expr::Cast { expr, .. } | Expr::Try(expr) => Self::scan_expr(expr, param_names, nonzero_params, has_loop),
+            Expr::Index { base, index } => {
+                if let (Expr::Var(arr_name), Expr::Var(idx_name)) = (base.as_ref(), index.as_ref()) {
+                    if param_names.contains(idx_name) {
+                        if let Some(&len) = array_lens.get(arr_name) {
+                            let pair = (idx_name.clone(), len);
+                            if !index_bounds.contains(&pair) {
+                                index_bounds.push(pair);
+                            }
+                        }
+                    }
+                }
+                Self::scan_expr(base, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
+                Self::scan_expr(index, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
+            }
+            Expr::Unary { operand, .. } => Self::scan_expr(operand, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop),
+            Expr::Cast { expr, .. } | Expr::Try(expr) => Self::scan_expr(expr, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop),
             Expr::Call { args, .. } => {
-                for a in args { Self::scan_expr(a, param_names, nonzero_params, has_loop); }
+                for a in args { Self::scan_expr(a, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop); }
             }
             Expr::MethodCall { receiver, args, .. } => {
-                Self::scan_expr(receiver, param_names, nonzero_params, has_loop);
-                for a in args { Self::scan_expr(a, param_names, nonzero_params, has_loop); }
+                Self::scan_expr(receiver, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
+                for a in args { Self::scan_expr(a, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop); }
             }
             Expr::If { condition, then_branch, else_branch } => {
-                Self::scan_expr(condition, param_names, nonzero_params, has_loop);
-                Self::scan_stmts(then_branch, param_names, nonzero_params, has_loop);
+                Self::scan_expr(condition, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
+                Self::scan_stmts(then_branch, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                 if let Some(eb) = else_branch {
-                    Self::scan_stmts(eb, param_names, nonzero_params, has_loop);
+                    Self::scan_stmts(eb, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                 }
             }
             Expr::Match { scrutinee, arms } => {
-                Self::scan_expr(scrutinee, param_names, nonzero_params, has_loop);
+                Self::scan_expr(scrutinee, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                 for arm in arms {
-                    Self::scan_stmts(&arm.body, param_names, nonzero_params, has_loop);
+                    Self::scan_stmts(&arm.body, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                 }
             }
-            Expr::Block(stmts) => Self::scan_stmts(stmts, param_names, nonzero_params, has_loop),
+            Expr::Block(stmts) => Self::scan_stmts(stmts, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop),
             _ => {}
         }
     }
@@ -1717,56 +1741,59 @@ impl ContractSynthesisPass {
     fn scan_stmts(
         stmts: &[Stmt],
         param_names: &HashSet<String>,
+        array_lens: &HashMap<String, usize>,
         nonzero_params: &mut Vec<String>,
+        shift_params: &mut Vec<String>,
+        index_bounds: &mut Vec<(String, usize)>,
         has_loop: &mut bool,
     ) {
         for s in stmts {
             match s {
                 Stmt::While { condition, body } => {
                     *has_loop = true;
-                    Self::scan_expr(condition, param_names, nonzero_params, has_loop);
-                    Self::scan_stmts(body, param_names, nonzero_params, has_loop);
+                    Self::scan_expr(condition, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
+                    Self::scan_stmts(body, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                 }
                 Stmt::WhileLet { expr, body, .. } => {
                     *has_loop = true;
-                    Self::scan_expr(expr, param_names, nonzero_params, has_loop);
-                    Self::scan_stmts(body, param_names, nonzero_params, has_loop);
+                    Self::scan_expr(expr, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
+                    Self::scan_stmts(body, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                 }
                 Stmt::Loop { body } => {
                     *has_loop = true;
-                    Self::scan_stmts(body, param_names, nonzero_params, has_loop);
+                    Self::scan_stmts(body, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                 }
                 Stmt::For { iter, body, .. } => {
                     *has_loop = true;
-                    Self::scan_expr(iter, param_names, nonzero_params, has_loop);
-                    Self::scan_stmts(body, param_names, nonzero_params, has_loop);
+                    Self::scan_expr(iter, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
+                    Self::scan_stmts(body, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                 }
-                Stmt::Let { value, .. } => Self::scan_expr(value, param_names, nonzero_params, has_loop),
+                Stmt::Let { value, .. } => Self::scan_expr(value, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop),
                 Stmt::Assign { target, value } | Stmt::CompoundAssign { target, value, .. } => {
-                    Self::scan_expr(target, param_names, nonzero_params, has_loop);
-                    Self::scan_expr(value, param_names, nonzero_params, has_loop);
+                    Self::scan_expr(target, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
+                    Self::scan_expr(value, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                 }
                 Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::TailExpr(e) => {
-                    Self::scan_expr(e, param_names, nonzero_params, has_loop);
+                    Self::scan_expr(e, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                 }
                 Stmt::If { condition, then_branch, else_branch } => {
-                    Self::scan_expr(condition, param_names, nonzero_params, has_loop);
-                    Self::scan_stmts(then_branch, param_names, nonzero_params, has_loop);
+                    Self::scan_expr(condition, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
+                    Self::scan_stmts(then_branch, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                     if let Some(eb) = else_branch {
-                        Self::scan_stmts(eb, param_names, nonzero_params, has_loop);
+                        Self::scan_stmts(eb, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                     }
                 }
                 Stmt::IfLet { expr, then_branch, else_branch, .. } => {
-                    Self::scan_expr(expr, param_names, nonzero_params, has_loop);
-                    Self::scan_stmts(then_branch, param_names, nonzero_params, has_loop);
+                    Self::scan_expr(expr, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
+                    Self::scan_stmts(then_branch, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                     if let Some(eb) = else_branch {
-                        Self::scan_stmts(eb, param_names, nonzero_params, has_loop);
+                        Self::scan_stmts(eb, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                     }
                 }
                 Stmt::Match { scrutinee, arms } => {
-                    Self::scan_expr(scrutinee, param_names, nonzero_params, has_loop);
+                    Self::scan_expr(scrutinee, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                     for arm in arms {
-                        Self::scan_stmts(&arm.body, param_names, nonzero_params, has_loop);
+                        Self::scan_stmts(&arm.body, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                     }
                 }
                 _ => {}
@@ -1776,10 +1803,54 @@ impl ContractSynthesisPass {
 
     fn synthesize_fn(func: &mut Function, synthesized: &mut usize) {
         let param_names: HashSet<String> = func.parameters.iter().map(|p| p.name.clone()).collect();
+        let mut array_lens: HashMap<String, usize> = HashMap::new();
+        for p in &func.parameters {
+            match &p.ty {
+                Type::Array { length, .. } => {
+                    array_lens.insert(p.name.clone(), *length);
+                }
+                Type::Reference { target, .. } => {
+                    if let Type::Array { length, .. } = target.as_ref() {
+                        array_lens.insert(p.name.clone(), *length);
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut nonzero = Vec::new();
+        let mut shift_params = Vec::new();
+        let mut index_bounds = Vec::new();
         let mut has_loop = false;
-        Self::scan_stmts(&func.body, &param_names, &mut nonzero, &mut has_loop);
+        Self::scan_stmts(
+            &func.body,
+            &param_names,
+            &array_lens,
+            &mut nonzero,
+            &mut shift_params,
+            &mut index_bounds,
+            &mut has_loop,
+        );
 
+        for s in shift_params {
+            let clause = format!("{s} < 64");
+            if !func.contracts.requires.iter().any(|c| c.expression == clause) {
+                func.contracts.requires.push(ContractClause {
+                    name: Some(format!("{s}_shift_bound")),
+                    expression: clause,
+                });
+                *synthesized += 1;
+            }
+        }
+        for (idx, len) in index_bounds {
+            let clause = format!("{idx} < {len}");
+            if !func.contracts.requires.iter().any(|c| c.expression == clause) {
+                func.contracts.requires.push(ContractClause {
+                    name: Some(format!("{idx}_in_bounds")),
+                    expression: clause,
+                });
+                *synthesized += 1;
+            }
+        }
         for p in nonzero {
             let clause = format!("{p} ≢ 0");
             if !func.contracts.requires.iter().any(|c| c.expression == clause) {

@@ -1,4 +1,4 @@
-//! `rbridge` — RattleBridge v0.5.0 Command-Line Interface
+//! `rbridge` — RattleBridge v0.6.0 Command-Line Interface
 //!
 //! Commands:
 //! - `rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize] [--fold-consts] [--synth-contracts] [--cache <dir>]`
@@ -31,7 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-const RBRIDGE_VERSION: &str = "0.5.0";
+const RBRIDGE_VERSION: &str = "0.6.0";
 
 fn print_usage() {
     eprintln!(

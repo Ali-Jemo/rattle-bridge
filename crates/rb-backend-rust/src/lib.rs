@@ -151,7 +151,7 @@ impl RustBackend {
                 format!("({})", rendered.join(", "))
             }
             Expr::If { condition, then_branch, else_branch } => {
-                let mut out = format!("if {} {{\n", self.emit_expr(condition));
+                let mut out = format!("if {} {{\n", self.emit_expr_top(condition));
                 for s in then_branch {
                     out.push_str(&self.emit_stmt(s, 2));
                 }
@@ -184,6 +184,33 @@ impl RustBackend {
         }
     }
 
+    fn emit_expr_top(&self, expr: &Expr) -> String {
+        let s = self.emit_expr(expr);
+        if matches!(expr, Expr::Binary { .. } | Expr::Unary { .. } | Expr::Cast { .. })
+            && s.starts_with('(')
+            && s.ends_with(')')
+        {
+            // Strip only a single matching outer pair of parentheses
+            let mut depth = 0i32;
+            let bytes = s.as_bytes();
+            let mut wraps_whole = true;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'(' { depth += 1; }
+                else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_whole = false;
+                        break;
+                    }
+                }
+            }
+            if wraps_whole {
+                return s[1..s.len() - 1].to_string();
+            }
+        }
+        s
+    }
+
     fn emit_stmt(&self, stmt: &Stmt, indent: usize) -> String {
         let pad = "    ".repeat(indent);
         match stmt {
@@ -193,10 +220,10 @@ impl RustBackend {
                     .as_ref()
                     .map(|t| format!(": {}", t.format_rust_like()))
                     .unwrap_or_default();
-                format!("{pad}let {m}{name}{t} = {};\n", self.emit_expr(value))
+                format!("{pad}let {m}{name}{t} = {};\n", self.emit_expr_top(value))
             }
             Stmt::Assign { target, value } => {
-                format!("{pad}{} = {};\n", self.emit_expr(target), self.emit_expr(value))
+                format!("{pad}{} = {};\n", self.emit_expr(target), self.emit_expr_top(value))
             }
             Stmt::CompoundAssign { target, op, value, .. } => {
                 format!(
@@ -206,10 +233,10 @@ impl RustBackend {
                     self.emit_expr(value)
                 )
             }
-            Stmt::Return(Some(e)) => format!("{pad}return {};\n", self.emit_expr(e)),
+            Stmt::Return(Some(e)) => format!("{pad}return {};\n", self.emit_expr_top(e)),
             Stmt::Return(None) => format!("{pad}return;\n"),
             Stmt::While { condition, body } => {
-                let mut out = format!("{pad}while {} {{\n", self.emit_expr(condition));
+                let mut out = format!("{pad}while {} {{\n", self.emit_expr_top(condition));
                 for s in body {
                     out.push_str(&self.emit_stmt(s, indent + 1));
                 }
@@ -247,7 +274,7 @@ impl RustBackend {
             Stmt::Break => format!("{pad}break;\n"),
             Stmt::Continue => format!("{pad}continue;\n"),
             Stmt::If { condition, then_branch, else_branch } => {
-                let mut out = format!("{pad}if {} {{\n", self.emit_expr(condition));
+                let mut out = format!("{pad}if {} {{\n", self.emit_expr_top(condition));
                 for s in then_branch {
                     out.push_str(&self.emit_stmt(s, indent + 1));
                 }
@@ -291,8 +318,8 @@ impl RustBackend {
                 out
             }
             Stmt::Prove(prop) => format!("{pad}// [rattle-erased prove!] {prop}\n"),
-            Stmt::Expr(e) => format!("{pad}{};\n", self.emit_expr(e)),
-            Stmt::TailExpr(e) => format!("{pad}{}\n", self.emit_expr(e)),
+            Stmt::Expr(e) => format!("{pad}{};\n", self.emit_expr_top(e)),
+            Stmt::TailExpr(e) => format!("{pad}{}\n", self.emit_expr_top(e)),
         }
     }
 
