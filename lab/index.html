@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RattleBridge Lab v0.3.0 — Interactive Rust ↔ Anthropic Rattle Compiler & Differential Verifier</title>
+  <title>RattleBridge Lab v0.4.0 — Interactive Rust ↔ Anthropic Rattle Compiler & Differential Verifier</title>
   <style>
     :root {
       --bg: #0b0f14;
@@ -165,15 +165,16 @@
   <header>
     <div class="brand">
       <span>RattleBridge Lab</span>
-      <span class="badge">rbridge v0.3.0 · RBIR + Verifier</span>
+      <span class="badge">rbridge v0.4.0 · RBIR + Verifier</span>
     </div>
     <div class="controls">
       <select id="presetSelect" title="Load example preset">
-        <option value="capKernel">Preset 1: Capability Kernel (union + packed IDT + const fold + Differential Verify)</option>
-        <option value="gdt">Preset 2: Kernel GDT (#[repr(packed)] + static mut + enum)</option>
-        <option value="bitmap">Preset 3: Kernel Bitmap Allocator (trait + impl + for + ?)</option>
-        <option value="rattleRing">Preset 4: Verified Rattle (.rt) -> Pure #![no_std] Rust</option>
-        <option value="asmGuard">Preset 5: Unsupported asm! Safety Guard</option>
+        <option value="ziqaKernel">Preset 1: ZiqaKernel (136B packed Inode + CapabilityId + if let + Monomorphize)</option>
+        <option value="capKernel">Preset 2: Capability Kernel (union + packed IDT + const fold + Differential Verify)</option>
+        <option value="gdt">Preset 3: Kernel GDT (#[repr(packed)] + static mut + enum)</option>
+        <option value="bitmap">Preset 4: Kernel Bitmap Allocator (trait + impl + for + ?)</option>
+        <option value="rattleRing">Preset 5: Verified Rattle (.rt) -> Pure #![no_std] Rust</option>
+        <option value="asmGuard">Preset 6: Unsupported asm! Safety Guard</option>
       </select>
       <select id="directionSelect" title="Compilation direction">
         <option value="rust-to-rattle-plain">Rust ──▶ Native Rattle (Plain .rt + AnTT)</option>
@@ -181,17 +182,19 @@
         <option value="rattle-to-rust">Rattle (.rt) ──▶ Pure #![no_std] Rust (Ring-0)</option>
       </select>
       <button id="verifyBtn" class="success">Differential Verify</button>
-      <button id="runTestsBtn" class="success">Run 15 Browser Tests</button>
+      <button id="runTestsBtn" class="success">Run 19 Browser Tests</button>
       <button id="compileBtn" class="primary">Compile</button>
     </div>
   </header>
 
   <div class="passbar">
     <span>Passes:</span>
-    <label><input type="checkbox" id="passPacked" checked /> PackedStruct (R/W)</label>
-    <label><input type="checkbox" id="passUnion" checked /> Union (R/W)</label>
+    <label><input type="checkbox" id="passPacked" checked /> PackedStruct</label>
+    <label><input type="checkbox" id="passUnion" checked /> Union</label>
     <label><input type="checkbox" id="passStaticMut" checked /> StaticMut</label>
     <label><input type="checkbox" id="passTry" checked /> Try (?)</label>
+    <label><input type="checkbox" id="passIfLet" checked /> IfLet→match</label>
+    <label><input type="checkbox" id="passMono" checked /> Monomorphize</label>
     <label><input type="checkbox" id="passFold" checked /> ConstFold</label>
     <label><input type="checkbox" id="passSynth" checked /> SynthContracts</label>
     <label><input type="checkbox" id="passNorm" checked /> TypeNorm</label>
@@ -227,6 +230,65 @@
   <script src="./test_suite.js"></script>
   <script>
     const PRESETS = {
+      ziqaKernel: {
+        direction: "rust-to-rattle-plain",
+        code: `#![no_std]
+
+pub type BlockNum = u32;
+pub const INODE_SIZE: usize = 136;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilityId(pub u64);
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub enum JournalOp {
+    Free = 0,
+    AllocBlock = 1,
+    FreeBlock = 2,
+    WriteInode = 3,
+    WriteBitmap = 4,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct ZiqaInode {
+    pub checksum: u32,
+    pub mode: u16,
+    pub nlink: u16,
+    pub uid: u16,
+    pub gid: u16,
+    pub size: u32,
+    pub mtime: u32,
+    pub ctime: u32,
+    pub atime: u32,
+    pub blocks: [u32; 10],
+    pub block_checksums: [u32; 10],
+    pub indirect: u32,
+    pub double_indirect: u32,
+    pub indirect_checksum: u32,
+    pub double_indirect_checksum: u32,
+    pub reserved: [u8; 12],
+}
+const _: () = assert!(core::mem::size_of::<ZiqaInode>() == INODE_SIZE);
+
+pub fn clamp_val<T>(val: T, max: T) -> T {
+    if val > max { max } else { val }
+}
+
+pub fn clamp_block_offset(off: u64, limit: u64) -> u64 {
+    clamp_val::<u64>(off, limit)
+}
+
+#[no_mangle]
+pub extern "C" fn ziqa_cap_check(held: u64, required: u64) -> bool {
+    if let 0 = required {
+        return true;
+    }
+    (held & required) == required
+}`,
+      },
       capKernel: {
         direction: "rust-to-rattle-plain",
         code: `#![no_std]
@@ -409,6 +471,8 @@ pub unsafe fn halt_cpu() {
         lowerUnions: document.getElementById("passUnion").checked,
         lowerStaticMut: document.getElementById("passStaticMut").checked,
         lowerTry: document.getElementById("passTry").checked,
+        lowerIfLet: document.getElementById("passIfLet").checked,
+        monomorphize: document.getElementById("passMono").checked,
         foldConsts: document.getElementById("passFold").checked,
         synthContracts: document.getElementById("passSynth").checked,
         normalizeTypes: document.getElementById("passNorm").checked,
@@ -473,7 +537,7 @@ pub unsafe fn halt_cpu() {
           <div class="metric-card"><div class="k">Mismatches</div><div class="v" style="color:${lastDiff.mismatches ? "#ef4444" : "#10b981"}">${lastDiff.mismatches}</div></div>
         </div>`;
         if (!lastDiff.cases.length) {
-          outputWrap.innerHTML = cards + `<div class="diag-item diag-Info">No pure top-level scalar functions found in this snippet to execute differentially. Try Preset 1 (Capability Kernel) or Preset 4 (Verified Rattle).</div>`;
+          outputWrap.innerHTML = cards + `<div class="diag-item diag-Info">No pure top-level scalar functions found in this snippet to execute differentially. Try Preset 1 (ZiqaKernel) or Preset 2 (Capability Kernel).</div>`;
           return;
         }
         const rows = lastDiff.cases
@@ -536,7 +600,7 @@ pub unsafe fn halt_cpu() {
       runCompile();
     };
     directionSelect.onchange = runCompile;
-    ["passPacked", "passUnion", "passStaticMut", "passTry", "passFold", "passSynth", "passNorm", "passDce"].forEach((id) => {
+    ["passPacked", "passUnion", "passStaticMut", "passTry", "passIfLet", "passMono", "passFold", "passSynth", "passNorm", "passDce"].forEach((id) => {
       document.getElementById(id).onchange = runCompile;
     });
     document.getElementById("compileBtn").onclick = runCompile;
@@ -552,8 +616,8 @@ pub unsafe fn halt_cpu() {
       debounce = setTimeout(runCompile, 120);
     });
 
-    editor.value = PRESETS.capKernel.code;
-    directionSelect.value = PRESETS.capKernel.direction;
+    editor.value = PRESETS.ziqaKernel.code;
+    directionSelect.value = PRESETS.ziqaKernel.direction;
     runCompile();
   </script>
 </body>

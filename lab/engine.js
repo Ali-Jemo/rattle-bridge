@@ -401,7 +401,7 @@
     parseGenerics() {
       if (!this.eat("Lt")) return [];
       const params = [];
-      while (!this.check("Gt") && !this.atEof()) {
+      while (!this.check("Gt") && !this.check("Shr") && !this.atEof()) {
         if (this.eatKw("const")) {
           const name = this.expectIdent();
           const bounds = [];
@@ -421,6 +421,19 @@
               const s = this.peek().start;
               let depth = 0;
               while (!this.atEof()) {
+                if (this.check("Shr")) {
+                  if (depth >= 2) {
+                    const t = this.advance();
+                    depth -= 2;
+                    if (depth === 0) { b += this.src.slice(s, t.end); break; }
+                  } else {
+                    const endOne = this.tokens[this.pos].start + 1;
+                    this.tokens[this.pos] = { ...this.tokens[this.pos], kind: "Gt", value: ">", start: endOne };
+                    depth = Math.max(0, depth - 1);
+                    if (depth === 0) { b += this.src.slice(s, endOne); break; }
+                  }
+                  continue;
+                }
                 const t = this.advance();
                 if (t.kind === "Lt") depth++;
                 else if (t.kind === "Gt") {
@@ -439,7 +452,12 @@
         params.push({ name, bounds });
         if (!this.eat("Comma")) break;
       }
-      this.expect("Gt");
+      if (this.check("Shr")) {
+        const cur = this.tokens[this.pos];
+        this.tokens[this.pos] = { ...cur, kind: "Gt", value: ">", start: cur.start + 1 };
+      } else {
+        this.expect("Gt");
+      }
       return params;
     }
 
@@ -510,6 +528,7 @@
         isBinary: false,
         submodules: [],
         imports: [],
+        typeAliases: [],
         consts: [],
         statics: [],
         structs: [],
@@ -556,6 +575,8 @@
             });
           }
           mod.imports.push(path);
+        } else if (this.checkKw("type")) {
+          mod.typeAliases.push(this.parseTypeAlias(vis));
         } else if (this.checkKw("struct")) {
           mod.structs.push(this.parseStruct(vis, attrs));
         } else if (this.checkKw("enum")) {
@@ -570,7 +591,7 @@
           mod.consts.push(this.parseConst(vis));
         } else if (this.checkKw("static")) {
           mod.statics.push(this.parseStatic(vis));
-        } else if (this.checkKw("fn") || this.checkKw("unsafe") || this.isConstFn()) {
+        } else if (this.checkKw("fn") || this.checkKw("unsafe") || this.checkKw("extern") || this.isConstFn()) {
           const fn = this.parseFunction(vis, attrs);
           if (fn.name === "main") mod.isBinary = true;
           mod.functions.push(fn);
@@ -592,8 +613,18 @@
       return (
         this.checkKw("const") &&
         this.peek(1).kind === "Ident" &&
-        (this.peek(1).value === "fn" || this.peek(1).value === "unsafe")
+        (this.peek(1).value === "fn" || this.peek(1).value === "unsafe" || this.peek(1).value === "extern")
       );
+    }
+
+    parseTypeAlias(vis) {
+      this.expectKw("type");
+      const name = this.expectIdent();
+      const generics = this.parseGenerics();
+      this.expect("Eq");
+      const target = this.parseType();
+      this.expect("Semi");
+      return { vis, name, generics, target };
     }
 
     parseStruct(vis, attrs) {
@@ -601,6 +632,22 @@
       const name = this.expectIdent();
       const generics = this.parseGenerics();
       this.skipWhereClause();
+      if (this.eat("LParen")) {
+        const fields = [];
+        let idx = 0;
+        while (!this.check("RParen") && !this.atEof()) {
+          const fvis = this.parseVisibility();
+          const fty = this.parseType();
+          fields.push({ vis: fvis, name: String(idx++), ty: fty });
+          if (!this.eat("Comma")) break;
+        }
+        this.expect("RParen");
+        this.expect("Semi");
+        return { vis, name, generics, repr: attrs.repr, derives: attrs.derives, isTuple: true, fields, ghostFields: [] };
+      }
+      if (this.eat("Semi")) {
+        return { vis, name, generics, repr: attrs.repr, derives: attrs.derives, isTuple: false, fields: [], ghostFields: [] };
+      }
       this.expect("LBrace");
       const fields = [];
       const ghostFields = [];
@@ -621,7 +668,7 @@
         this.eat("Comma");
       }
       this.expect("RBrace");
-      return { vis, name, generics, repr: attrs.repr, derives: attrs.derives, fields, ghostFields };
+      return { vis, name, generics, repr: attrs.repr, derives: attrs.derives, isTuple: false, fields, ghostFields };
     }
 
     parseUnion(vis, attrs) {
@@ -844,6 +891,11 @@
     parseFunction(vis, attrs) {
       const isConst = this.eatKw("const");
       const isUnsafe = this.eatKw("unsafe");
+      let isExternC = false;
+      if (this.eatKw("extern")) {
+        isExternC = true;
+        if (this.check("Str")) this.advance();
+      }
       this.expectKw("fn");
       const name = this.expectIdent();
       const generics = this.parseGenerics();
@@ -852,9 +904,25 @@
       this.skipWhereClause();
       const contracts = this.parseContracts(attrs);
       const body = this.parseBlock();
-      const fn = { vis, name, generics, receiver, isUnsafe, isConst, params, returnType, contracts, body, lowIR: null };
+      const fn = { vis, name, generics, receiver, isUnsafe, isConst, isExternC, params, returnType, contracts, body, lowIR: null };
       fn.lowIR = lowerToLowIR(fn);
       return fn;
+    }
+
+    parseTypeArgs() {
+      this.expect("Lt");
+      const args = [];
+      while (!this.check("Gt") && !this.check("Shr") && !this.atEof()) {
+        args.push(this.parseType());
+        if (!this.eat("Comma")) break;
+      }
+      if (this.check("Shr")) {
+        const cur = this.tokens[this.pos];
+        this.tokens[this.pos] = { ...cur, kind: "Gt", value: ">", start: cur.start + 1 };
+      } else {
+        this.expect("Gt");
+      }
+      return args;
     }
 
     parseType() {
@@ -893,6 +961,19 @@
         const start = this.peek().start;
         let depth = 0;
         while (!this.atEof()) {
+          if (this.check("Shr")) {
+            if (depth >= 2) {
+              const t = this.advance();
+              depth -= 2;
+              if (depth === 0) { full += this.src.slice(start, t.end); break; }
+            } else {
+              const endOne = this.tokens[this.pos].start + 1;
+              this.tokens[this.pos] = { ...this.tokens[this.pos], kind: "Gt", value: ">", start: endOne };
+              depth = Math.max(0, depth - 1);
+              if (depth === 0) { full += this.src.slice(start, endOne); break; }
+            }
+            continue;
+          }
           const t = this.advance();
           if (t.kind === "Lt") depth++;
           else if (t.kind === "Gt") {
@@ -935,12 +1016,24 @@
         return { kind: "Return", value };
       }
       if (this.eatKw("while")) {
+        if (this.eatKw("let")) {
+          const pattern = this.parsePattern();
+          this.expect("Eq");
+          const expr = this.parseExpr(false);
+          const body = this.parseBlock();
+          return { kind: "WhileLet", pattern, expr, body };
+        }
         const condition = this.parseExpr(false);
         const body = this.parseBlock();
         return { kind: "While", condition, body };
       }
       if (this.eatKw("for")) {
-        const variable = this.expectIdent();
+        let prefix = "";
+        if (this.eat("And")) {
+          prefix += "&";
+          if (this.eatKw("mut")) prefix += "mut ";
+        }
+        const variable = prefix + this.expectIdent();
         this.expectKw("in");
         const iter = this.parseExpr(false);
         const body = this.parseBlock();
@@ -984,11 +1077,24 @@
         return { kind: "CompoundAssign", target: expr, op, value, overflow: this.defaultOverflow };
       }
       if (this.eat("Semi")) return { kind: "Expr", expr };
+      if (expr.kind === "Block" && !this.check("RBrace")) return { kind: "Expr", expr };
       return { kind: "TailExpr", expr };
     }
 
     parseIfStmt() {
       this.expectKw("if");
+      if (this.eatKw("let")) {
+        const pattern = this.parsePattern();
+        this.expect("Eq");
+        const expr = this.parseExpr(false);
+        const thenBranch = this.parseBlock();
+        let elseBranch = null;
+        if (this.eatKw("else")) {
+          elseBranch = this.checkKw("if") ? [this.parseIfStmt()] : this.parseBlock();
+        }
+        this.eat("Semi");
+        return { kind: "IfLet", pattern, expr, thenBranch, elseBranch };
+      }
       const condition = this.parseExpr(false);
       const thenBranch = this.parseBlock();
       let elseBranch = null;
@@ -1027,6 +1133,11 @@
 
     parseSinglePattern() {
       const t = this.peek();
+      if (t.kind === "And") {
+        this.advance();
+        const m = this.eatKw("mut") ? "mut " : "";
+        return `&${m}${this.parseSinglePattern()}`;
+      }
       if (t.kind === "Int") { this.advance(); return String(t.value); }
       if (t.kind === "Minus") { this.advance(); return "-" + this.expect("Int").value; }
       if (t.kind === "Char") { this.advance(); return `'${t.value}'`; }
@@ -1120,6 +1231,10 @@
       while (true) {
         if (this.eat("Dot")) {
           const member = this.check("Int") ? String(this.advance().value) : this.expectIdent();
+          if (this.check("ColonColon") && this.peek(1).kind === "Lt") {
+            this.advance();
+            this.parseTypeArgs();
+          }
           if (this.eat("LParen")) {
             expr = { kind: "MethodCall", receiver: expr, method: member, args: this.parseArgList() };
           } else {
@@ -1221,17 +1336,28 @@
       }
       if (t.kind === "Ident") {
         const name = this.advance().value;
+        const segs = [name];
+        let typeArgs = [];
+        while (this.eat("ColonColon")) {
+          if (this.check("Lt")) {
+            typeArgs = this.parseTypeArgs();
+          } else {
+            segs.push(this.expectIdent());
+          }
+        }
+        const full = segs.join("::");
         if (this.eat("Bang")) {
-          if (name === "asm") {
+          const baseMacro = segs[segs.length - 1];
+          if (baseMacro === "asm") {
             this.features.push({
               feature: "asm_macro",
-              location: `line ${t.line}: asm!(...)`,
+              location: `line ${t.line}: ${full}!(...)`,
               detail: "Rattle does not support Rust's `asm!` macro; use verified `asm fn`",
             });
-          } else if (name === "include_bytes" || name === "include_str") {
+          } else if (baseMacro === "include_bytes" || baseMacro === "include_str") {
             this.features.push({
               feature: "include_bytes",
-              location: `line ${t.line}: ${name}!(...)`,
+              location: `line ${t.line}: ${full}!(...)`,
               detail: "Rattle lacks include_bytes!/include_str!; materialize into const array",
             });
           }
@@ -1239,12 +1365,9 @@
           if (this.check("LParen")) rawArgs = this.captureDelimited("LParen", "RParen");
           else if (this.check("LBrace")) rawArgs = this.captureDelimited("LBrace", "RBrace");
           else if (this.check("LBracket")) rawArgs = this.captureDelimited("LBracket", "RBracket");
-          return { kind: "MacroCall", name, rawArgs };
+          return { kind: "MacroCall", name: full, rawArgs };
         }
-        const segs = [name];
-        while (this.eat("ColonColon")) segs.push(this.expectIdent());
-        const full = segs.join("::");
-        if (this.eat("LParen")) return { kind: "Call", callee: full, args: this.parseArgList() };
+        if (this.eat("LParen")) return { kind: "Call", callee: full, typeArgs, args: this.parseArgList() };
         if (allowStruct && this.check("LBrace")) {
           this.advance();
           const fields = [];
@@ -1412,6 +1535,19 @@
             cur = xBB;
             break;
           }
+          case "WhileLet": {
+            const cBB = freshBlock(), bBB = freshBlock(), xBB = freshBlock();
+            term({ kind: "Jump", target: cBB });
+            cur = cBB;
+            const disc = lowerExpr(s.expr);
+            term({ kind: "Switch", disc, targets: [[s.pattern, bBB]], otherwise: xBB });
+            loopStack.push([cBB, xBB]);
+            cur = bBB; lowerStmts(s.body);
+            if (!isTerm()) term({ kind: "Jump", target: cBB });
+            loopStack.pop();
+            cur = xBB;
+            break;
+          }
           case "For": {
             const it = lowerExpr(s.iter);
             const hBB = freshBlock(), bBB = freshBlock(), xBB = freshBlock();
@@ -1446,6 +1582,16 @@
             break;
           case "If":
             lowerExpr({ kind: "If", condition: s.condition, thenBranch: s.thenBranch, elseBranch: s.elseBranch });
+            break;
+          case "IfLet":
+            lowerExpr({
+              kind: "Match",
+              scrutinee: s.expr,
+              arms: [
+                { pattern: s.pattern, guard: null, body: s.thenBranch },
+                { pattern: "_", guard: null, body: s.elseBranch || [] },
+              ],
+            });
             break;
           case "Match":
             lowerExpr({ kind: "Match", scrutinee: s.scrutinee, arms: s.arms });
@@ -1527,6 +1673,7 @@
       receiver: "&self",
       isUnsafe: false,
       isConst: false,
+      isExternC: false,
       params: [],
       returnType: fty,
       contracts: { isTotal: false, neverPanics: false, unconfined: false, requires: [], ensures: [] },
@@ -1566,6 +1713,7 @@
       receiver: "&mut self",
       isUnsafe: false,
       isConst: false,
+      isExternC: false,
       params: [{ name: "value", mutable: false, ty: fty }],
       returnType: "()",
       contracts: { isTotal: false, neverPanics: false, unconfined: false, requires: [], ensures: [] },
@@ -1634,6 +1782,7 @@
         generics: u.generics.slice(),
         repr: "C",
         derives,
+        isTuple: false,
         fields: [{ vis: "pub", name: "raw", ty: `[u8; ${maxSz}]` }],
         ghostFields: [],
       });
@@ -1658,6 +1807,221 @@
       });
     }
     return diags;
+  }
+
+  function runIfLetLowering(mod) {
+    let count = 0;
+    const walkExpr = (e) => {
+      if (!e || typeof e !== "object") return;
+      if (e.left) walkExpr(e.left);
+      if (e.right) walkExpr(e.right);
+      if (e.operand) walkExpr(e.operand);
+      if (e.expr) walkExpr(e.expr);
+      if (e.inner) walkExpr(e.inner);
+      if (e.receiver) walkExpr(e.receiver);
+      if (e.base) walkExpr(e.base);
+      if (e.index) walkExpr(e.index);
+      if (e.body) walkExpr(e.body);
+      if (e.args) e.args.forEach(walkExpr);
+      if (e.items) e.items.forEach(walkExpr);
+      if (e.condition) walkExpr(e.condition);
+      if (e.thenBranch) walkStmts(e.thenBranch);
+      if (e.elseBranch) walkStmts(e.elseBranch);
+      if (e.scrutinee) walkExpr(e.scrutinee);
+      if (e.arms) e.arms.forEach((a) => walkStmts(a.body));
+      if (e.stmts) walkStmts(e.stmts);
+    };
+    const walkStmts = (stmts) => {
+      for (let i = 0; i < stmts.length; i++) {
+        const s = stmts[i];
+        if (s.kind === "IfLet") {
+          walkExpr(s.expr);
+          walkStmts(s.thenBranch);
+          if (s.elseBranch) walkStmts(s.elseBranch);
+          stmts[i] = {
+            kind: "Match",
+            scrutinee: s.expr,
+            arms: [
+              { pattern: s.pattern, guard: null, body: s.thenBranch },
+              { pattern: "_", guard: null, body: s.elseBranch || [] },
+            ],
+          };
+          count++;
+          continue;
+        }
+        if (s.kind === "WhileLet") {
+          walkExpr(s.expr);
+          walkStmts(s.body);
+          stmts[i] = {
+            kind: "Loop",
+            body: [
+              {
+                kind: "Match",
+                scrutinee: s.expr,
+                arms: [
+                  { pattern: s.pattern, guard: null, body: s.body },
+                  { pattern: "_", guard: null, body: [{ kind: "Break" }] },
+                ],
+              },
+            ],
+          };
+          count++;
+          continue;
+        }
+        if (s.value) walkExpr(s.value);
+        if (s.target) walkExpr(s.target);
+        if (s.expr) walkExpr(s.expr);
+        if (s.condition) walkExpr(s.condition);
+        if (s.iter) walkExpr(s.iter);
+        if (s.body) walkStmts(s.body);
+        if (s.thenBranch) walkStmts(s.thenBranch);
+        if (s.elseBranch) walkStmts(s.elseBranch);
+        if (s.scrutinee) walkExpr(s.scrutinee);
+        if (s.arms) s.arms.forEach((a) => walkStmts(a.body));
+      }
+    };
+    for (const f of mod.functions) { walkStmts(f.body); f.lowIR = lowerToLowIR(f); }
+    for (const imp of mod.impls) for (const m of imp.methods) { walkStmts(m.body); m.lowIR = lowerToLowIR(m); }
+    return count > 0
+      ? [{ level: "Info", feature: "if_let_lowering", strategy: "lowering", message: `Lowered ${count} \`if let\`/\`while let\` statement(s) into canonical exhaustive \`match\`` }]
+      : [];
+  }
+
+  function runMonomorphization(mod) {
+    const genericFns = new Map();
+    for (const f of mod.functions) {
+      if (f.generics && f.generics.length > 0) genericFns.set(f.name, f);
+    }
+    if (!genericFns.size) return [];
+
+    const specialized = new Map();
+    const sanitize = (ty) => ty.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+    const substType = (ty, map) => {
+      if (map.has(ty)) return map.get(ty);
+      let out = ty;
+      for (const [k, v] of map.entries()) {
+        out = out.replace(new RegExp(`\\b${k}\\b`, "g"), v);
+      }
+      return out;
+    };
+    const deepClone = (obj) => JSON.parse(JSON.stringify(obj));
+
+    const substExpr = (e, map) => {
+      if (!e || typeof e !== "object") return;
+      if (e.kind === "Cast") e.ty = substType(e.ty, map);
+      if (e.kind === "Call" && e.typeArgs) e.typeArgs = e.typeArgs.map((t) => substType(t, map));
+      if (e.kind === "Closure") e.params = e.params.map(([n, t]) => [n, t ? substType(t, map) : null]);
+      if (e.left) substExpr(e.left, map);
+      if (e.right) substExpr(e.right, map);
+      if (e.operand) substExpr(e.operand, map);
+      if (e.expr) substExpr(e.expr, map);
+      if (e.inner) substExpr(e.inner, map);
+      if (e.receiver) substExpr(e.receiver, map);
+      if (e.base) substExpr(e.base, map);
+      if (e.index) substExpr(e.index, map);
+      if (e.body) substExpr(e.body, map);
+      if (e.args) e.args.forEach((a) => substExpr(a, map));
+      if (e.items) e.items.forEach((a) => substExpr(a, map));
+      if (e.condition) substExpr(e.condition, map);
+      if (e.thenBranch) substStmts(e.thenBranch, map);
+      if (e.elseBranch) substStmts(e.elseBranch, map);
+      if (e.scrutinee) substExpr(e.scrutinee, map);
+      if (e.arms) e.arms.forEach((a) => substStmts(a.body, map));
+      if (e.stmts) substStmts(e.stmts, map);
+    };
+    const substStmts = (stmts, map) => {
+      for (const s of stmts) {
+        if (s.kind === "Let" && s.ty) s.ty = substType(s.ty, map);
+        if (s.value) substExpr(s.value, map);
+        if (s.target) substExpr(s.target, map);
+        if (s.expr) substExpr(s.expr, map);
+        if (s.condition) substExpr(s.condition, map);
+        if (s.iter) substExpr(s.iter, map);
+        if (s.body) substStmts(s.body, map);
+        if (s.thenBranch) substStmts(s.thenBranch, map);
+        if (s.elseBranch) substStmts(s.elseBranch, map);
+        if (s.scrutinee) substExpr(s.scrutinee, map);
+        if (s.arms) s.arms.forEach((a) => substStmts(a.body, map));
+      }
+    };
+
+    const rewriteExpr = (e) => {
+      if (!e || typeof e !== "object") return;
+      if (e.kind === "Call") {
+        e.args.forEach(rewriteExpr);
+        if (e.typeArgs && e.typeArgs.length > 0 && genericFns.has(e.callee)) {
+          const tmpl = genericFns.get(e.callee);
+          if (tmpl.generics.length === e.typeArgs.length) {
+            const mangled = `${tmpl.name}_${e.typeArgs.map(sanitize).join("_")}`;
+            if (!specialized.has(mangled)) {
+              const map = new Map();
+              tmpl.generics.forEach((gp, idx) => map.set(gp.name, e.typeArgs[idx]));
+              const inst = deepClone(tmpl);
+              inst.name = mangled;
+              inst.generics = [];
+              inst.params = inst.params.map((p) => ({ ...p, ty: substType(p.ty, map) }));
+              inst.returnType = substType(inst.returnType, map);
+              substStmts(inst.body, map);
+              inst.lowIR = lowerToLowIR(inst);
+              specialized.set(mangled, inst);
+            }
+            e.callee = mangled;
+            e.typeArgs = [];
+          }
+        }
+        return;
+      }
+      if (e.left) rewriteExpr(e.left);
+      if (e.right) rewriteExpr(e.right);
+      if (e.operand) rewriteExpr(e.operand);
+      if (e.expr) rewriteExpr(e.expr);
+      if (e.inner) rewriteExpr(e.inner);
+      if (e.receiver) rewriteExpr(e.receiver);
+      if (e.base) rewriteExpr(e.base);
+      if (e.index) rewriteExpr(e.index);
+      if (e.body) rewriteExpr(e.body);
+      if (e.args) e.args.forEach(rewriteExpr);
+      if (e.items) e.items.forEach(rewriteExpr);
+      if (e.condition) rewriteExpr(e.condition);
+      if (e.thenBranch) rewriteStmts(e.thenBranch);
+      if (e.elseBranch) rewriteStmts(e.elseBranch);
+      if (e.scrutinee) rewriteExpr(e.scrutinee);
+      if (e.arms) e.arms.forEach((a) => rewriteStmts(a.body));
+      if (e.stmts) rewriteStmts(e.stmts);
+    };
+    const rewriteStmts = (stmts) => {
+      for (const s of stmts) {
+        if (s.value) rewriteExpr(s.value);
+        if (s.target) rewriteExpr(s.target);
+        if (s.expr) rewriteExpr(s.expr);
+        if (s.condition) rewriteExpr(s.condition);
+        if (s.iter) rewriteExpr(s.iter);
+        if (s.body) rewriteStmts(s.body);
+        if (s.thenBranch) rewriteStmts(s.thenBranch);
+        if (s.elseBranch) rewriteStmts(s.elseBranch);
+        if (s.scrutinee) rewriteExpr(s.scrutinee);
+        if (s.arms) s.arms.forEach((a) => rewriteStmts(a.body));
+      }
+    };
+
+    for (const f of mod.functions) {
+      if (!f.generics || !f.generics.length) {
+        rewriteStmts(f.body);
+        f.lowIR = lowerToLowIR(f);
+      }
+    }
+    for (const imp of mod.impls) {
+      for (const m of imp.methods) {
+        rewriteStmts(m.body);
+        m.lowIR = lowerToLowIR(m);
+      }
+    }
+
+    const names = [...specialized.keys()].sort();
+    for (const n of names) mod.functions.push(specialized.get(n));
+    return names.length
+      ? [{ level: "Info", feature: "monomorphization", strategy: "lowering", message: `Monomorphized ${names.length} generic specialization(s): ${names.join(", ")}` }]
+      : [];
   }
 
   function runConstantFolding(mod) {
@@ -1738,7 +2102,7 @@
       };
       const scanS = (stmts) => {
         for (const s of stmts) {
-          if (s.kind === "While" || s.kind === "For" || s.kind === "Loop") hasLoop = true;
+          if (s.kind === "While" || s.kind === "WhileLet" || s.kind === "For" || s.kind === "Loop") hasLoop = true;
           if (s.value) scanE(s.value);
           if (s.expr) scanE(s.expr);
           if (s.condition) scanE(s.condition);
@@ -1898,6 +2262,15 @@
             if (r.flow === "return") return r;
             if (r.flow === "break") break;
           }
+        } else if (s.kind === "WhileLet") {
+          while (true) {
+            const val = evalExpr(s.expr, env);
+            const local = new Map(env);
+            if (!matchPat(s.pattern, val, local)) break;
+            const r = evalBlock(s.body, local);
+            if (r.flow === "return") return r;
+            if (r.flow === "break") break;
+          }
         } else if (s.kind === "For" && s.iter.kind === "Range") {
           const start = s.iter.start ? evalExpr(s.iter.start, env) : 0n;
           const end = s.iter.end ? evalExpr(s.iter.end, env) : start;
@@ -1919,6 +2292,16 @@
           const br = c ? s.thenBranch : s.elseBranch;
           if (br) {
             const r = evalBlock(br, env);
+            if (r.flow !== "none") return r;
+          }
+        } else if (s.kind === "IfLet") {
+          const val = evalExpr(s.expr, env);
+          const local = new Map(env);
+          if (matchPat(s.pattern, val, local)) {
+            const r = evalBlock(s.thenBranch, local);
+            if (r.flow !== "none") return r;
+          } else if (s.elseBranch) {
+            const r = evalBlock(s.elseBranch, env);
             if (r.flow !== "none") return r;
           }
         } else if (s.kind === "Match") {
@@ -1980,7 +2363,7 @@
     let mismatches = 0;
 
     for (const fn of origMod.functions) {
-      if (fn.receiver || fn.isUnsafe) continue;
+      if (fn.receiver || fn.isUnsafe || (fn.generics && fn.generics.length > 0)) continue;
       if (!fn.params.every((p) => scalarTypes.has(p.ty)) || !scalarTypes.has(fn.returnType)) continue;
       functionsVerified++;
       const vectors =
@@ -2020,7 +2403,7 @@
       if (atomics[st.ty]) {
         const atom = atomics[st.ty];
         st.ty = `core::sync::atomic::${atom}`;
-        st.value = { kind: "Call", callee: `core::sync::atomic::${atom}::new`, args: [oldVal] };
+        st.value = { kind: "Call", callee: `core::sync::atomic::${atom}::new`, typeArgs: [], args: [oldVal] };
         diags.push({
           level: "Info",
           feature: "static_mut",
@@ -2030,7 +2413,7 @@
       } else {
         const inner = st.ty;
         st.ty = `rrcl::SyncCell<${inner}>`;
-        st.value = { kind: "Call", callee: "rrcl::SyncCell::new", args: [oldVal] };
+        st.value = { kind: "Call", callee: "rrcl::SyncCell::new", typeArgs: [], args: [oldVal] };
         diags.push({
           level: "Warning",
           feature: "static_mut",
@@ -2054,7 +2437,7 @@
           scrutinee: inner,
           arms: [
             { pattern: "Ok(__rb_ok)", guard: null, body: [{ kind: "TailExpr", expr: { kind: "Var", name: "__rb_ok" } }] },
-            { pattern: "Err(__rb_err)", guard: null, body: [{ kind: "Return", value: { kind: "Call", callee: "Err", args: [{ kind: "Var", name: "__rb_err" }] } }] },
+            { pattern: "Err(__rb_err)", guard: null, body: [{ kind: "Return", value: { kind: "Call", callee: "Err", typeArgs: [], args: [{ kind: "Var", name: "__rb_err" }] } }] },
           ],
         };
       }
@@ -2296,7 +2679,10 @@
           const ps = e.params.map(([n, t]) => (t ? `${n}: ${t}` : n)).join(", ");
           return `|${ps}| ${emitExpr(e.body)}`;
         }
-        case "Call": return `${e.callee}(${e.args.map(emitExpr).join(", ")})`;
+        case "Call": {
+          const targs = e.typeArgs && e.typeArgs.length ? `::<${e.typeArgs.join(", ")}>` : "";
+          return `${e.callee}${targs}(${e.args.map(emitExpr).join(", ")})`;
+        }
         case "MacroCall": return `${e.name}!(${e.rawArgs})`;
         case "MethodCall": return `${emitExpr(e.receiver)}.${e.method}(${e.args.map(emitExpr).join(", ")})`;
         case "Field": return `${emitExpr(e.base)}.${e.field}`;
@@ -2342,6 +2728,8 @@
           return s.value ? `${pad}return ${emitExpr(s.value)};\n` : `${pad}return;\n`;
         case "While":
           return `${pad}while ${emitExpr(s.condition)} {\n${s.body.map((x) => emitStmt(x, indent + 1)).join("")}${pad}}\n`;
+        case "WhileLet":
+          return `${pad}while let ${s.pattern} = ${emitExpr(s.expr)} {\n${s.body.map((x) => emitStmt(x, indent + 1)).join("")}${pad}}\n`;
         case "For":
           return `${pad}for ${s.variable} in ${emitExpr(s.iter)} {\n${s.body.map((x) => emitStmt(x, indent + 1)).join("")}${pad}}\n`;
         case "Loop":
@@ -2350,6 +2738,11 @@
         case "Continue": return `${pad}continue;\n`;
         case "If": {
           let o = `${pad}if ${emitExpr(s.condition)} {\n${s.thenBranch.map((x) => emitStmt(x, indent + 1)).join("")}${pad}}`;
+          if (s.elseBranch) o += ` else {\n${s.elseBranch.map((x) => emitStmt(x, indent + 1)).join("")}${pad}}`;
+          return o + "\n";
+        }
+        case "IfLet": {
+          let o = `${pad}if let ${s.pattern} = ${emitExpr(s.expr)} {\n${s.thenBranch.map((x) => emitStmt(x, indent + 1)).join("")}${pad}}`;
           if (s.elseBranch) o += ` else {\n${s.elseBranch.map((x) => emitStmt(x, indent + 1)).join("")}${pad}}`;
           return o + "\n";
         }
@@ -2380,11 +2773,12 @@
       const vis = fn.vis === "pub" ? "pub " : "";
       const ckw = fn.isConst ? "const " : "";
       const ukw = fn.isUnsafe ? "unsafe " : "";
+      const ekw = fn.isExternC ? 'extern "C" ' : "";
       const ps = [];
       if (fn.receiver) ps.push(isRust && fn.receiver === "&pin mut self" ? "self: core::pin::Pin<&mut Self>" : fn.receiver);
       for (const p of fn.params) ps.push(`${p.mutable ? "mut " : ""}${p.name}: ${p.ty}`);
       const ret = fn.returnType === "()" ? "" : ` -> ${fn.returnType}`;
-      o += `${pad}${vis}${ckw}${ukw}fn ${fn.name}${fmtGenerics(fn.generics)}(${ps.join(", ")})${ret}`;
+      o += `${pad}${vis}${ckw}${ukw}${ekw}fn ${fn.name}${fmtGenerics(fn.generics)}(${ps.join(", ")})${ret}`;
       if (isPlainRattle && (fn.contracts.requires.length || fn.contracts.ensures.length)) {
         for (const r of fn.contracts.requires) o += `\n${pad}    requires${r.name ? " " + r.name : ""} { ${r.expression} }`;
         for (const e of fn.contracts.ensures) o += `\n${pad}    ensures${e.name ? " " + e.name : ""} { ${e.expression} }`;
@@ -2397,7 +2791,7 @@
     }
 
     function emitModule(mod) {
-      let o = `// Generated by RattleBridge Lab (rbridge) v0.2.0\n`;
+      let o = `// Generated by RattleBridge Lab (rbridge) v0.4.0\n`;
       o += isRust
         ? "// Target: Pure #![no_std] Rust (Ring-0 kernel ready)\n\n#![no_std]\n\n"
         : "// Target: Anthropic Rattle (anthropics/rattle)\n\n";
@@ -2413,6 +2807,11 @@
       }
       if (mod.imports.length) o += "\n";
 
+      for (const ta of (mod.typeAliases || [])) {
+        o += `${ta.vis === "pub" ? "pub " : ""}type ${ta.name}${fmtGenerics(ta.generics)} = ${ta.target};\n`;
+      }
+      if (mod.typeAliases && mod.typeAliases.length) o += "\n";
+
       for (const c of mod.consts) o += `${c.vis === "pub" ? "pub " : ""}const ${c.name}: ${c.ty} = ${emitExpr(c.value)};\n`;
       for (const st of mod.statics) o += `${st.vis === "pub" ? "pub " : ""}static ${st.mutable ? "mut " : ""}${st.name}: ${st.ty} = ${emitExpr(st.value)};\n`;
       if (mod.consts.length || mod.statics.length) o += "\n";
@@ -2423,10 +2822,15 @@
         if (repr) o += `${repr}\n`;
         const derives = isRust ? s.derives.filter((d) => d !== "Drop") : s.derives;
         if (derives.length) o += `#[derive(${derives.join(", ")})]\n`;
-        o += `${s.vis === "pub" ? "pub " : ""}struct ${s.name}${fmtGenerics(s.generics)} {\n`;
-        for (const f of s.fields) o += `    ${f.vis === "pub" ? "pub " : ""}${f.name}: ${f.ty},\n`;
-        if (isPlainRattle) for (const g of s.ghostFields) o += `    ghost ${g.name}: { ${g.predicate} },\n`;
-        o += "}\n\n";
+        if (s.isTuple) {
+          const elems = s.fields.map((f) => `${f.vis === "pub" ? "pub " : ""}${f.ty}`).join(", ");
+          o += `${s.vis === "pub" ? "pub " : ""}struct ${s.name}${fmtGenerics(s.generics)}(${elems});\n\n`;
+        } else {
+          o += `${s.vis === "pub" ? "pub " : ""}struct ${s.name}${fmtGenerics(s.generics)} {\n`;
+          for (const f of s.fields) o += `    ${f.vis === "pub" ? "pub " : ""}${f.name}: ${f.ty},\n`;
+          if (isPlainRattle) for (const g of s.ghostFields) o += `    ghost ${g.name}: { ${g.predicate} },\n`;
+          o += "}\n\n";
+        }
       }
 
       for (const e of mod.enums) {
@@ -2481,10 +2885,10 @@
 
   function formatLowIR(mod) {
     const lines = [
-      `module @${mod.name} (no_std=${mod.noStd}, structs=${mod.structs.length}, enums=${mod.enums.length}, traits=${mod.traits.length}, impls=${mod.impls.length}, fns=${mod.functions.length})`,
+      `module @${mod.name} (no_std=${mod.noStd}, type_aliases=${(mod.typeAliases || []).length}, structs=${mod.structs.length}, enums=${mod.enums.length}, traits=${mod.traits.length}, impls=${mod.impls.length}, fns=${mod.functions.length})`,
     ];
     const dumpFn = (prefix, fn) => {
-      lines.push(`\n  function @${prefix}${fn.name}() -> ${fn.returnType} {`);
+      lines.push(`\n  function @${prefix}${fn.name}${fmtGenerics(fn.generics)}() -> ${fn.returnType} {`);
       for (const r of fn.contracts.requires) lines.push(`    requires { ${r.expression} }`);
       for (const e of fn.contracts.ensures) lines.push(`    ensures { ${e.expression} }`);
       const low = fn.lowIR || lowerToLowIR(fn);
@@ -2519,6 +2923,8 @@
       if (options.lowerStaticMut !== false) diagnostics.push(...runStaticMutLowering(module));
     }
     if (options.lowerTry) diagnostics.push(...runTryOperatorLowering(module));
+    if (options.lowerIfLet !== false) diagnostics.push(...runIfLetLowering(module));
+    if (options.monomorphize) diagnostics.push(...runMonomorphization(module));
     if (options.foldConsts !== false) diagnostics.push(...runConstantFolding(module));
     if (!rattleInput && options.synthContracts) diagnostics.push(...runContractSynthesis(module));
 
@@ -2573,7 +2979,7 @@
       const dep = module.noStd ? '"@rattle//library/core"' : '"@rattle//library/std"';
       files.push({
         path: "BUILD.bazel",
-        content: `# Generated by RattleBridge Lab v0.3.0\nload("@rattle//bazel:rules.bzl", "${rule}")\n\n${rule}(\n    name = "${modName}",\n    deps = [${dep}],\n)\n`,
+        content: `# Generated by RattleBridge Lab v0.4.0\nload("@rattle//bazel:rules.bzl", "${rule}")\n\n${rule}(\n    name = "${modName}",\n    deps = [${dep}],\n)\n`,
       });
       files.push({ path: module.isBinary ? "src/main.rt" : "src/lib.rt", content: mainCode });
       if (emitMode === "rattle-plain") {
@@ -2595,7 +3001,7 @@
         }
         files.push({ path: "proofs/Lib.antt", content: proofLines.join("\n") + "\n" });
 
-        const loopFns = module.functions.filter((f) => f.body.some((s) => ["While", "For", "Loop"].includes(s.kind)));
+        const loopFns = module.functions.filter((f) => f.body.some((s) => ["While", "WhileLet", "For", "Loop"].includes(s.kind)));
         if (loopFns.length) {
           const invLines = [
             `-- Loop invariant & termination measure templates for \`${modName}\``,
@@ -2625,7 +3031,7 @@
   }
 
   const RattleBridgeEngine = {
-    VERSION: "0.3.0",
+    VERSION: "0.4.0",
     RATTLE_CAPABILITIES,
     tokenize,
     compile,

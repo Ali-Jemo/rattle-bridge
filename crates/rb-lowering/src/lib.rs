@@ -1,4 +1,4 @@
-//! Semantic Lowering, Optimization, Contract Synthesis & Cache Passes (`rb-lowering`) v0.3.0
+//! Semantic Lowering, Optimization, Monomorphization, Contract Synthesis & Cache Passes (`rb-lowering`) v0.4.0
 //!
 //! Operates purely on unified RBIR (`rb_ir::Module`):
 //! 1. `TypeNormalizationPass`: Rust <-> Rattle Drop linearity & enum repr normalization.
@@ -6,10 +6,12 @@
 //! 3. `UnionLoweringPass`: Converts `union` -> safe `#[repr(C)] raw: [u8; MAX_SIZE]` + LE `read_*` & `write_*`.
 //! 4. `StaticMutLoweringPass`: Converts `static mut` -> lock-free `Atomic*` / `rrcl::SyncCell`.
 //! 5. `TryOperatorLoweringPass`: Converts `expr?` -> explicit `match`.
-//! 6. `IncludeBytesMaterializerPass`: Materializes `include_bytes!`/`include_str!` into consts.
-//! 7. `ConstantFoldingPass`: Compile-time constant folding for arithmetic/bitwise expressions.
-//! 8. `ContractSynthesisPass`: Synthesizes Rattle `requires` (e.g. non-zero divisors) & `#[total]`.
-//! 9. `OverflowPolicyPass`, `OwnershipLoweringPass`, `DeadCodeEliminationPass`, `audit_module`, `ContentAddressedCache`.
+//! 6. `IfLetLoweringPass`: Converts `if let` -> `match` and `while let` -> `loop { match ... }`.
+//! 7. `MonomorphizationPass`: Specializes generic `fn foo<T>` + turbofish `foo::<u64>(...)` into `fn foo_u64`.
+//! 8. `IncludeBytesMaterializerPass`: Materializes `include_bytes!`/`include_str!` into consts.
+//! 9. `ConstantFoldingPass`: Compile-time constant folding for arithmetic/bitwise expressions.
+//! 10. `ContractSynthesisPass`: Synthesizes Rattle `requires` (e.g. non-zero divisors) & `#[total]`.
+//! 11. `OverflowPolicyPass`, `OwnershipLoweringPass`, `DeadCodeEliminationPass`, `audit_module`, `ContentAddressedCache`.
 
 use rb_core::{
     BridgeError, BridgeResult, CompatibilityReport, CompilerPass, Diagnostic, DiagnosticLevel,
@@ -79,6 +81,7 @@ fn build_le_reader_method(
         receiver: ReceiverKind::Ref,
         is_unsafe: false,
         is_const: false,
+        is_extern_c: false,
         parameters: Vec::new(),
         return_type: fty.clone(),
         contracts: FunctionContracts::default(),
@@ -139,6 +142,7 @@ fn build_le_writer_method(
         receiver: ReceiverKind::RefMut,
         is_unsafe: false,
         is_const: false,
+        is_extern_c: false,
         parameters: vec![Parameter {
             id: ValueId(1),
             name: "value".to_string(),
@@ -373,6 +377,7 @@ impl CompilerPass for UnionLoweringPass {
                 generics: u.generics.clone(),
                 repr: ReprKind::C,
                 derives,
+                is_tuple: false,
                 fields: vec![FieldDef {
                     visibility: Visibility::Public,
                     name: "raw".to_string(),
@@ -449,6 +454,7 @@ impl CompilerPass for StaticMutLoweringPass {
                     st.ty = Type::Named(format!("core::sync::atomic::{atom}"));
                     st.value = Expr::Call {
                         callee: format!("core::sync::atomic::{atom}::new"),
+                        type_args: Vec::new(),
                         args: vec![old_val],
                     };
                     diags.push(Diagnostic {
@@ -466,6 +472,7 @@ impl CompilerPass for StaticMutLoweringPass {
                     st.ty = Type::Named(format!("rrcl::SyncCell<{inner}>"));
                     st.value = Expr::Call {
                         callee: "rrcl::SyncCell::new".to_string(),
+                        type_args: Vec::new(),
                         args: vec![old_val],
                     };
                     diags.push(Diagnostic {
@@ -522,6 +529,7 @@ impl TryOperatorLoweringPass {
                             guard: None,
                             body: vec![Stmt::Return(Some(Expr::Call {
                                 callee: "Err".to_string(),
+                                type_args: Vec::new(),
                                 args: vec![Expr::Var("__rb_err".to_string())],
                             }))],
                         },
@@ -588,6 +596,10 @@ impl TryOperatorLoweringPass {
                     Self::lower_expr(condition, count);
                     Self::lower_stmts(body, count);
                 }
+                Stmt::WhileLet { expr, body, .. } => {
+                    Self::lower_expr(expr, count);
+                    Self::lower_stmts(body, count);
+                }
                 Stmt::For { iter, body, .. } => {
                     Self::lower_expr(iter, count);
                     Self::lower_stmts(body, count);
@@ -595,6 +607,11 @@ impl TryOperatorLoweringPass {
                 Stmt::Loop { body } => Self::lower_stmts(body, count),
                 Stmt::If { condition, then_branch, else_branch } => {
                     Self::lower_expr(condition, count);
+                    Self::lower_stmts(then_branch, count);
+                    if let Some(eb) = else_branch { Self::lower_stmts(eb, count); }
+                }
+                Stmt::IfLet { expr, then_branch, else_branch, .. } => {
+                    Self::lower_expr(expr, count);
                     Self::lower_stmts(then_branch, count);
                     if let Some(eb) = else_branch { Self::lower_stmts(eb, count); }
                 }
@@ -642,7 +659,525 @@ impl CompilerPass for TryOperatorLoweringPass {
 }
 
 // ============================================================================
-// 6. IncludeBytes / IncludeStr Materializer Pass
+// 6. IfLet / WhileLet Canonicalization Pass (`if let` -> `match`, `while let` -> `loop { match }`)
+// ============================================================================
+
+pub struct IfLetLoweringPass;
+
+impl IfLetLoweringPass {
+    fn lower_expr(expr: &mut Expr, count: &mut usize) {
+        match expr {
+            Expr::Binary { left, right, .. } => {
+                Self::lower_expr(left, count);
+                Self::lower_expr(right, count);
+            }
+            Expr::Unary { operand, .. } => Self::lower_expr(operand, count),
+            Expr::Cast { expr, .. } | Expr::Try(expr) => Self::lower_expr(expr, count),
+            Expr::Range { start, end, .. } => {
+                if let Some(s) = start { Self::lower_expr(s, count); }
+                if let Some(e) = end { Self::lower_expr(e, count); }
+            }
+            Expr::Closure { body, .. } => Self::lower_expr(body, count),
+            Expr::Call { args, .. } => {
+                for a in args { Self::lower_expr(a, count); }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                Self::lower_expr(receiver, count);
+                for a in args { Self::lower_expr(a, count); }
+            }
+            Expr::Field { base, .. } => Self::lower_expr(base, count),
+            Expr::Index { base, index } => {
+                Self::lower_expr(base, count);
+                Self::lower_expr(index, count);
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, e) in fields { Self::lower_expr(e, count); }
+            }
+            Expr::ArrayInit(items) | Expr::Tuple(items) => {
+                for e in items { Self::lower_expr(e, count); }
+            }
+            Expr::ArrayRepeat { value, .. } => Self::lower_expr(value, count),
+            Expr::If { condition, then_branch, else_branch } => {
+                Self::lower_expr(condition, count);
+                Self::lower_stmts(then_branch, count);
+                if let Some(eb) = else_branch { Self::lower_stmts(eb, count); }
+            }
+            Expr::Match { scrutinee, arms } => {
+                Self::lower_expr(scrutinee, count);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard { Self::lower_expr(g, count); }
+                    Self::lower_stmts(&mut arm.body, count);
+                }
+            }
+            Expr::Block(stmts) => Self::lower_stmts(stmts, count),
+            Expr::Literal(_) | Expr::Var(_) | Expr::Path(_) | Expr::MacroCall { .. } => {}
+        }
+    }
+
+    fn lower_stmts(stmts: &mut [Stmt], count: &mut usize) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::IfLet { pattern, expr, then_branch, else_branch } => {
+                    Self::lower_expr(expr, count);
+                    Self::lower_stmts(then_branch, count);
+                    if let Some(eb) = else_branch {
+                        Self::lower_stmts(eb, count);
+                    }
+                    let pat = pattern.clone();
+                    let scrutinee = expr.clone();
+                    let tb = then_branch.clone();
+                    let eb = else_branch.clone().unwrap_or_default();
+                    *stmt = Stmt::Match {
+                        scrutinee,
+                        arms: vec![
+                            MatchArm { pattern: pat, guard: None, body: tb },
+                            MatchArm { pattern: Pattern::Wildcard, guard: None, body: eb },
+                        ],
+                    };
+                    *count += 1;
+                }
+                Stmt::WhileLet { pattern, expr, body } => {
+                    Self::lower_expr(expr, count);
+                    Self::lower_stmts(body, count);
+                    let pat = pattern.clone();
+                    let scrutinee = expr.clone();
+                    let b = body.clone();
+                    *stmt = Stmt::Loop {
+                        body: vec![Stmt::Match {
+                            scrutinee,
+                            arms: vec![
+                                MatchArm { pattern: pat, guard: None, body: b },
+                                MatchArm {
+                                    pattern: Pattern::Wildcard,
+                                    guard: None,
+                                    body: vec![Stmt::Break],
+                                },
+                            ],
+                        }],
+                    };
+                    *count += 1;
+                }
+                Stmt::Let { value, .. } => Self::lower_expr(value, count),
+                Stmt::Assign { target, value } | Stmt::CompoundAssign { target, value, .. } => {
+                    Self::lower_expr(target, count);
+                    Self::lower_expr(value, count);
+                }
+                Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::TailExpr(e) => Self::lower_expr(e, count),
+                Stmt::While { condition, body } => {
+                    Self::lower_expr(condition, count);
+                    Self::lower_stmts(body, count);
+                }
+                Stmt::For { iter, body, .. } => {
+                    Self::lower_expr(iter, count);
+                    Self::lower_stmts(body, count);
+                }
+                Stmt::Loop { body } => Self::lower_stmts(body, count),
+                Stmt::If { condition, then_branch, else_branch } => {
+                    Self::lower_expr(condition, count);
+                    Self::lower_stmts(then_branch, count);
+                    if let Some(eb) = else_branch { Self::lower_stmts(eb, count); }
+                }
+                Stmt::Match { scrutinee, arms } => {
+                    Self::lower_expr(scrutinee, count);
+                    for arm in arms {
+                        if let Some(g) = &mut arm.guard { Self::lower_expr(g, count); }
+                        Self::lower_stmts(&mut arm.body, count);
+                    }
+                }
+                Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Prove(_) => {}
+            }
+        }
+    }
+}
+
+impl CompilerPass for IfLetLoweringPass {
+    fn name(&self) -> &str {
+        "if-let-lowering"
+    }
+
+    fn run(&self, module: &mut Module) -> BridgeResult<Vec<Diagnostic>> {
+        let mut count = 0usize;
+        for f in &mut module.functions {
+            Self::lower_stmts(&mut f.body, &mut count);
+            f.low_ir = Some(lower_to_low_ir(f));
+        }
+        for imp in &mut module.impls {
+            for m in &mut imp.methods {
+                Self::lower_stmts(&mut m.body, &mut count);
+                m.low_ir = Some(lower_to_low_ir(m));
+            }
+        }
+        let mut diags = Vec::new();
+        if count > 0 {
+            diags.push(Diagnostic {
+                level: DiagnosticLevel::Info,
+                feature: "if_let_lowering".to_string(),
+                strategy: TranslationStrategy::SemanticLowering,
+                message: format!(
+                    "lowered {count} `if let`/`while let` statement(s) into canonical exhaustive `match`"
+                ),
+            });
+        }
+        Ok(diags)
+    }
+}
+
+// ============================================================================
+// 7. Generic Monomorphization Pass (`fn f<T>` + `f::<u64>(...)` -> `fn f_u64`)
+// ============================================================================
+
+pub struct MonomorphizationPass;
+
+impl MonomorphizationPass {
+    fn sanitize_type_suffix(ty: &Type) -> String {
+        ty.format_rust_like()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>()
+            .trim_matches('_')
+            .to_string()
+    }
+
+    fn subst_type(ty: &Type, map: &HashMap<String, Type>) -> Type {
+        match ty {
+            Type::Named(n) | Type::Generic(n) => {
+                if let Some(rep) = map.get(n) {
+                    rep.clone()
+                } else {
+                    ty.clone()
+                }
+            }
+            Type::Array { element, length } => Type::Array {
+                element: Box::new(Self::subst_type(element, map)),
+                length: *length,
+            },
+            Type::Slice { element } => Type::Slice {
+                element: Box::new(Self::subst_type(element, map)),
+            },
+            Type::Tuple(elems) => Type::Tuple(elems.iter().map(|t| Self::subst_type(t, map)).collect()),
+            Type::Reference { target, mutability } => Type::Reference {
+                target: Box::new(Self::subst_type(target, map)),
+                mutability: *mutability,
+            },
+            Type::Pointer { target, mutability } => Type::Pointer {
+                target: Box::new(Self::subst_type(target, map)),
+                mutability: *mutability,
+            },
+            _ => ty.clone(),
+        }
+    }
+
+    fn subst_expr(expr: &mut Expr, map: &HashMap<String, Type>) {
+        match expr {
+            Expr::Cast { expr, ty } => {
+                Self::subst_expr(expr, map);
+                *ty = Self::subst_type(ty, map);
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::subst_expr(left, map);
+                Self::subst_expr(right, map);
+            }
+            Expr::Unary { operand, .. } => Self::subst_expr(operand, map),
+            Expr::Try(inner) => Self::subst_expr(inner, map),
+            Expr::Range { start, end, .. } => {
+                if let Some(s) = start { Self::subst_expr(s, map); }
+                if let Some(e) = end { Self::subst_expr(e, map); }
+            }
+            Expr::Closure { params, body } => {
+                for (_, ty) in params {
+                    if let Some(t) = ty {
+                        *t = Self::subst_type(t, map);
+                    }
+                }
+                Self::subst_expr(body, map);
+            }
+            Expr::Call { type_args, args, .. } => {
+                for t in type_args {
+                    *t = Self::subst_type(t, map);
+                }
+                for a in args {
+                    Self::subst_expr(a, map);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                Self::subst_expr(receiver, map);
+                for a in args { Self::subst_expr(a, map); }
+            }
+            Expr::Field { base, .. } => Self::subst_expr(base, map),
+            Expr::Index { base, index } => {
+                Self::subst_expr(base, map);
+                Self::subst_expr(index, map);
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, e) in fields { Self::subst_expr(e, map); }
+            }
+            Expr::ArrayInit(items) | Expr::Tuple(items) => {
+                for e in items { Self::subst_expr(e, map); }
+            }
+            Expr::ArrayRepeat { value, .. } => Self::subst_expr(value, map),
+            Expr::If { condition, then_branch, else_branch } => {
+                Self::subst_expr(condition, map);
+                Self::subst_stmts(then_branch, map);
+                if let Some(eb) = else_branch { Self::subst_stmts(eb, map); }
+            }
+            Expr::Match { scrutinee, arms } => {
+                Self::subst_expr(scrutinee, map);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard { Self::subst_expr(g, map); }
+                    Self::subst_stmts(&mut arm.body, map);
+                }
+            }
+            Expr::Block(stmts) => Self::subst_stmts(stmts, map),
+            _ => {}
+        }
+    }
+
+    fn subst_stmts(stmts: &mut [Stmt], map: &HashMap<String, Type>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { ty, value, .. } => {
+                    if let Some(t) = ty {
+                        *t = Self::subst_type(t, map);
+                    }
+                    Self::subst_expr(value, map);
+                }
+                Stmt::Assign { target, value } | Stmt::CompoundAssign { target, value, .. } => {
+                    Self::subst_expr(target, map);
+                    Self::subst_expr(value, map);
+                }
+                Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::TailExpr(e) => Self::subst_expr(e, map),
+                Stmt::While { condition, body } => {
+                    Self::subst_expr(condition, map);
+                    Self::subst_stmts(body, map);
+                }
+                Stmt::WhileLet { expr, body, .. } => {
+                    Self::subst_expr(expr, map);
+                    Self::subst_stmts(body, map);
+                }
+                Stmt::For { iter, body, .. } => {
+                    Self::subst_expr(iter, map);
+                    Self::subst_stmts(body, map);
+                }
+                Stmt::Loop { body } => Self::subst_stmts(body, map),
+                Stmt::If { condition, then_branch, else_branch } => {
+                    Self::subst_expr(condition, map);
+                    Self::subst_stmts(then_branch, map);
+                    if let Some(eb) = else_branch { Self::subst_stmts(eb, map); }
+                }
+                Stmt::IfLet { expr, then_branch, else_branch, .. } => {
+                    Self::subst_expr(expr, map);
+                    Self::subst_stmts(then_branch, map);
+                    if let Some(eb) = else_branch { Self::subst_stmts(eb, map); }
+                }
+                Stmt::Match { scrutinee, arms } => {
+                    Self::subst_expr(scrutinee, map);
+                    for arm in arms {
+                        if let Some(g) = &mut arm.guard { Self::subst_expr(g, map); }
+                        Self::subst_stmts(&mut arm.body, map);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn rewrite_calls_in_expr(
+        expr: &mut Expr,
+        generic_fns: &HashMap<String, Function>,
+        specialized: &mut HashMap<String, Function>,
+        next_fn_id: &mut u32,
+    ) {
+        match expr {
+            Expr::Call { callee, type_args, args } => {
+                for a in args.iter_mut() {
+                    Self::rewrite_calls_in_expr(a, generic_fns, specialized, next_fn_id);
+                }
+                if !type_args.is_empty() {
+                    if let Some(template) = generic_fns.get(callee.as_str()) {
+                        if template.generics.len() == type_args.len() {
+                            let suffixes: Vec<String> =
+                                type_args.iter().map(Self::sanitize_type_suffix).collect();
+                            let mangled = format!("{}_{}", template.name, suffixes.join("_"));
+                            if !specialized.contains_key(&mangled) {
+                                let mut map = HashMap::new();
+                                for (gp, concrete) in template.generics.iter().zip(type_args.iter()) {
+                                    map.insert(gp.name.clone(), concrete.clone());
+                                }
+                                let mut inst = template.clone();
+                                inst.id = FunctionId(*next_fn_id);
+                                *next_fn_id += 1;
+                                inst.name = mangled.clone();
+                                inst.generics.clear();
+                                for p in &mut inst.parameters {
+                                    p.ty = Self::subst_type(&p.ty, &map);
+                                }
+                                inst.return_type = Self::subst_type(&inst.return_type, &map);
+                                Self::subst_stmts(&mut inst.body, &map);
+                                inst.low_ir = Some(lower_to_low_ir(&inst));
+                                specialized.insert(mangled.clone(), inst);
+                            }
+                            *callee = mangled;
+                            type_args.clear();
+                        }
+                    }
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::rewrite_calls_in_expr(left, generic_fns, specialized, next_fn_id);
+                Self::rewrite_calls_in_expr(right, generic_fns, specialized, next_fn_id);
+            }
+            Expr::Unary { operand, .. } => {
+                Self::rewrite_calls_in_expr(operand, generic_fns, specialized, next_fn_id);
+            }
+            Expr::Cast { expr, .. } | Expr::Try(expr) => {
+                Self::rewrite_calls_in_expr(expr, generic_fns, specialized, next_fn_id);
+            }
+            Expr::Closure { body, .. } => {
+                Self::rewrite_calls_in_expr(body, generic_fns, specialized, next_fn_id);
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                Self::rewrite_calls_in_expr(receiver, generic_fns, specialized, next_fn_id);
+                for a in args {
+                    Self::rewrite_calls_in_expr(a, generic_fns, specialized, next_fn_id);
+                }
+            }
+            Expr::If { condition, then_branch, else_branch } => {
+                Self::rewrite_calls_in_expr(condition, generic_fns, specialized, next_fn_id);
+                Self::rewrite_calls_in_stmts(then_branch, generic_fns, specialized, next_fn_id);
+                if let Some(eb) = else_branch {
+                    Self::rewrite_calls_in_stmts(eb, generic_fns, specialized, next_fn_id);
+                }
+            }
+            Expr::Match { scrutinee, arms } => {
+                Self::rewrite_calls_in_expr(scrutinee, generic_fns, specialized, next_fn_id);
+                for arm in arms {
+                    Self::rewrite_calls_in_stmts(&mut arm.body, generic_fns, specialized, next_fn_id);
+                }
+            }
+            Expr::Block(stmts) => {
+                Self::rewrite_calls_in_stmts(stmts, generic_fns, specialized, next_fn_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn rewrite_calls_in_stmts(
+        stmts: &mut [Stmt],
+        generic_fns: &HashMap<String, Function>,
+        specialized: &mut HashMap<String, Function>,
+        next_fn_id: &mut u32,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { value, .. } => {
+                    Self::rewrite_calls_in_expr(value, generic_fns, specialized, next_fn_id);
+                }
+                Stmt::Assign { target, value } | Stmt::CompoundAssign { target, value, .. } => {
+                    Self::rewrite_calls_in_expr(target, generic_fns, specialized, next_fn_id);
+                    Self::rewrite_calls_in_expr(value, generic_fns, specialized, next_fn_id);
+                }
+                Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::TailExpr(e) => {
+                    Self::rewrite_calls_in_expr(e, generic_fns, specialized, next_fn_id);
+                }
+                Stmt::While { condition, body } => {
+                    Self::rewrite_calls_in_expr(condition, generic_fns, specialized, next_fn_id);
+                    Self::rewrite_calls_in_stmts(body, generic_fns, specialized, next_fn_id);
+                }
+                Stmt::WhileLet { expr, body, .. } => {
+                    Self::rewrite_calls_in_expr(expr, generic_fns, specialized, next_fn_id);
+                    Self::rewrite_calls_in_stmts(body, generic_fns, specialized, next_fn_id);
+                }
+                Stmt::For { iter, body, .. } => {
+                    Self::rewrite_calls_in_expr(iter, generic_fns, specialized, next_fn_id);
+                    Self::rewrite_calls_in_stmts(body, generic_fns, specialized, next_fn_id);
+                }
+                Stmt::Loop { body } => {
+                    Self::rewrite_calls_in_stmts(body, generic_fns, specialized, next_fn_id);
+                }
+                Stmt::If { condition, then_branch, else_branch } => {
+                    Self::rewrite_calls_in_expr(condition, generic_fns, specialized, next_fn_id);
+                    Self::rewrite_calls_in_stmts(then_branch, generic_fns, specialized, next_fn_id);
+                    if let Some(eb) = else_branch {
+                        Self::rewrite_calls_in_stmts(eb, generic_fns, specialized, next_fn_id);
+                    }
+                }
+                Stmt::IfLet { expr, then_branch, else_branch, .. } => {
+                    Self::rewrite_calls_in_expr(expr, generic_fns, specialized, next_fn_id);
+                    Self::rewrite_calls_in_stmts(then_branch, generic_fns, specialized, next_fn_id);
+                    if let Some(eb) = else_branch {
+                        Self::rewrite_calls_in_stmts(eb, generic_fns, specialized, next_fn_id);
+                    }
+                }
+                Stmt::Match { scrutinee, arms } => {
+                    Self::rewrite_calls_in_expr(scrutinee, generic_fns, specialized, next_fn_id);
+                    for arm in arms {
+                        Self::rewrite_calls_in_stmts(&mut arm.body, generic_fns, specialized, next_fn_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl CompilerPass for MonomorphizationPass {
+    fn name(&self) -> &str {
+        "monomorphization"
+    }
+
+    fn run(&self, module: &mut Module) -> BridgeResult<Vec<Diagnostic>> {
+        let mut generic_fns = HashMap::new();
+        for f in &module.functions {
+            if !f.generics.is_empty() {
+                generic_fns.insert(f.name.clone(), f.clone());
+            }
+        }
+        if generic_fns.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut specialized: HashMap<String, Function> = HashMap::new();
+        let mut next_fn_id = 30_000u32;
+
+        for f in &mut module.functions {
+            if f.generics.is_empty() {
+                Self::rewrite_calls_in_stmts(&mut f.body, &generic_fns, &mut specialized, &mut next_fn_id);
+                f.low_ir = Some(lower_to_low_ir(f));
+            }
+        }
+        for imp in &mut module.impls {
+            for m in &mut imp.methods {
+                Self::rewrite_calls_in_stmts(&mut m.body, &generic_fns, &mut specialized, &mut next_fn_id);
+                m.low_ir = Some(lower_to_low_ir(m));
+            }
+        }
+
+        let mut diags = Vec::new();
+        let mut names: Vec<String> = specialized.keys().cloned().collect();
+        names.sort();
+        for name in &names {
+            if let Some(inst) = specialized.remove(name) {
+                module.functions.push(inst);
+            }
+        }
+        if !names.is_empty() {
+            diags.push(Diagnostic {
+                level: DiagnosticLevel::Info,
+                feature: "monomorphization".to_string(),
+                strategy: TranslationStrategy::SemanticLowering,
+                message: format!(
+                    "monomorphized {} generic specialization(s): {}",
+                    names.len(),
+                    names.join(", ")
+                ),
+            });
+        }
+        Ok(diags)
+    }
+}
+
+// ============================================================================
+// 8. IncludeBytes / IncludeStr Materializer Pass
 // ============================================================================
 
 pub struct IncludeBytesMaterializerPass {
@@ -724,7 +1259,7 @@ impl CompilerPass for IncludeBytesMaterializerPass {
 }
 
 // ============================================================================
-// 7. Constant Folding Pass (Compile-Time Evaluation)
+// 9. Constant Folding Pass (Compile-Time Evaluation)
 // ============================================================================
 
 pub struct ConstantFoldingPass;
@@ -795,6 +1330,10 @@ impl ConstantFoldingPass {
                     Self::fold_expr(condition, folded);
                     Self::fold_stmts(body, folded);
                 }
+                Stmt::WhileLet { expr, body, .. } => {
+                    Self::fold_expr(expr, folded);
+                    Self::fold_stmts(body, folded);
+                }
                 Stmt::For { iter, body, .. } => {
                     Self::fold_expr(iter, folded);
                     Self::fold_stmts(body, folded);
@@ -802,6 +1341,11 @@ impl ConstantFoldingPass {
                 Stmt::Loop { body } => Self::fold_stmts(body, folded),
                 Stmt::If { condition, then_branch, else_branch } => {
                     Self::fold_expr(condition, folded);
+                    Self::fold_stmts(then_branch, folded);
+                    if let Some(eb) = else_branch { Self::fold_stmts(eb, folded); }
+                }
+                Stmt::IfLet { expr, then_branch, else_branch, .. } => {
+                    Self::fold_expr(expr, folded);
                     Self::fold_stmts(then_branch, folded);
                     if let Some(eb) = else_branch { Self::fold_stmts(eb, folded); }
                 }
@@ -852,7 +1396,7 @@ impl CompilerPass for ConstantFoldingPass {
 }
 
 // ============================================================================
-// 8. Automatic AnTT Contract Synthesis Pass (`requires` + `#[total]`)
+// 10. Automatic AnTT Contract Synthesis Pass (`requires` + `#[total]`)
 // ============================================================================
 
 pub struct ContractSynthesisPass;
@@ -916,6 +1460,11 @@ impl ContractSynthesisPass {
                     Self::scan_expr(condition, param_names, nonzero_params, has_loop);
                     Self::scan_stmts(body, param_names, nonzero_params, has_loop);
                 }
+                Stmt::WhileLet { expr, body, .. } => {
+                    *has_loop = true;
+                    Self::scan_expr(expr, param_names, nonzero_params, has_loop);
+                    Self::scan_stmts(body, param_names, nonzero_params, has_loop);
+                }
                 Stmt::Loop { body } => {
                     *has_loop = true;
                     Self::scan_stmts(body, param_names, nonzero_params, has_loop);
@@ -935,6 +1484,13 @@ impl ContractSynthesisPass {
                 }
                 Stmt::If { condition, then_branch, else_branch } => {
                     Self::scan_expr(condition, param_names, nonzero_params, has_loop);
+                    Self::scan_stmts(then_branch, param_names, nonzero_params, has_loop);
+                    if let Some(eb) = else_branch {
+                        Self::scan_stmts(eb, param_names, nonzero_params, has_loop);
+                    }
+                }
+                Stmt::IfLet { expr, then_branch, else_branch, .. } => {
+                    Self::scan_expr(expr, param_names, nonzero_params, has_loop);
                     Self::scan_stmts(then_branch, param_names, nonzero_params, has_loop);
                     if let Some(eb) = else_branch {
                         Self::scan_stmts(eb, param_names, nonzero_params, has_loop);
@@ -1003,7 +1559,7 @@ impl CompilerPass for ContractSynthesisPass {
 }
 
 // ============================================================================
-// 9. Overflow Policy Pass
+// 11. Overflow Policy Pass
 // ============================================================================
 
 pub struct OverflowPolicyPass {
@@ -1087,6 +1643,10 @@ impl OverflowPolicyPass {
                     self.rewrite_expr(condition);
                     self.rewrite_stmts(body);
                 }
+                Stmt::WhileLet { expr, body, .. } => {
+                    self.rewrite_expr(expr);
+                    self.rewrite_stmts(body);
+                }
                 Stmt::For { iter, body, .. } => {
                     self.rewrite_expr(iter);
                     self.rewrite_stmts(body);
@@ -1094,6 +1654,11 @@ impl OverflowPolicyPass {
                 Stmt::Loop { body } => self.rewrite_stmts(body),
                 Stmt::If { condition, then_branch, else_branch } => {
                     self.rewrite_expr(condition);
+                    self.rewrite_stmts(then_branch);
+                    if let Some(eb) = else_branch { self.rewrite_stmts(eb); }
+                }
+                Stmt::IfLet { expr, then_branch, else_branch, .. } => {
+                    self.rewrite_expr(expr);
                     self.rewrite_stmts(then_branch);
                     if let Some(eb) = else_branch { self.rewrite_stmts(eb); }
                 }
@@ -1131,7 +1696,7 @@ impl CompilerPass for OverflowPolicyPass {
 }
 
 // ============================================================================
-// 10. Ownership Lowering Pass
+// 12. Ownership Lowering Pass
 // ============================================================================
 
 pub struct OwnershipLoweringPass;
@@ -1202,14 +1767,14 @@ impl CompilerPass for OwnershipLoweringPass {
 }
 
 // ============================================================================
-// 11. Reachability & Dead Code Elimination Pass
+// 13. Reachability & Dead Code Elimination Pass
 // ============================================================================
 
 pub struct DeadCodeEliminationPass;
 
 fn collect_calls_in_expr(expr: &Expr, out: &mut HashSet<String>) {
     match expr {
-        Expr::Call { callee, args } => {
+        Expr::Call { callee, args, .. } => {
             out.insert(callee.clone());
             for a in args { collect_calls_in_expr(a, out); }
         }
@@ -1272,6 +1837,10 @@ fn collect_calls_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
                 collect_calls_in_expr(condition, out);
                 collect_calls_in_stmts(body, out);
             }
+            Stmt::WhileLet { expr, body, .. } => {
+                collect_calls_in_expr(expr, out);
+                collect_calls_in_stmts(body, out);
+            }
             Stmt::For { iter, body, .. } => {
                 collect_calls_in_expr(iter, out);
                 collect_calls_in_stmts(body, out);
@@ -1279,6 +1848,11 @@ fn collect_calls_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
             Stmt::Loop { body } => collect_calls_in_stmts(body, out),
             Stmt::If { condition, then_branch, else_branch } => {
                 collect_calls_in_expr(condition, out);
+                collect_calls_in_stmts(then_branch, out);
+                if let Some(eb) = else_branch { collect_calls_in_stmts(eb, out); }
+            }
+            Stmt::IfLet { expr, then_branch, else_branch, .. } => {
+                collect_calls_in_expr(expr, out);
                 collect_calls_in_stmts(then_branch, out);
                 if let Some(eb) = else_branch { collect_calls_in_stmts(eb, out); }
             }
@@ -1353,7 +1927,7 @@ impl CompilerPass for DeadCodeEliminationPass {
 }
 
 // ============================================================================
-// 12. Compatibility Auditor & Content-Addressed Translation Cache
+// 14. Compatibility Auditor & Content-Addressed Translation Cache
 // ============================================================================
 
 pub fn audit_module(module: &Module, caps: &TargetCapabilities) -> CompatibilityReport {
@@ -1472,7 +2046,7 @@ impl ContentAddressedCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rb_ir::{TypeId, UnionDef};
+    use rb_ir::{GenericParam, TypeId, UnionDef};
 
     #[test]
     fn lowers_union_into_safe_byte_array_with_readers_and_writers() {
@@ -1518,6 +2092,7 @@ mod tests {
             receiver: ReceiverKind::None,
             is_unsafe: false,
             is_const: false,
+            is_extern_c: false,
             parameters: vec![
                 Parameter { id: ValueId(0), name: "n".to_string(), mutable: false, ty: Type::u64() },
                 Parameter { id: ValueId(1), name: "d".to_string(), mutable: false, ty: Type::u64() },
@@ -1539,5 +2114,69 @@ mod tests {
         ContractSynthesisPass.run(&mut module).unwrap();
         assert!(module.functions[0].contracts.is_total);
         assert_eq!(module.functions[0].contracts.requires[0].expression, "d ≢ 0");
+    }
+
+    #[test]
+    fn monomorphizes_generic_turbofish_call_and_lowers_if_let() {
+        let mut module = Module { name: "mono".to_string(), ..Default::default() };
+        module.functions.push(Function {
+            id: FunctionId(0),
+            visibility: Visibility::Public,
+            name: "id".to_string(),
+            generics: vec![GenericParam { name: "T".to_string(), bounds: vec![] }],
+            receiver: ReceiverKind::None,
+            is_unsafe: false,
+            is_const: false,
+            is_extern_c: false,
+            parameters: vec![Parameter {
+                id: ValueId(0),
+                name: "x".to_string(),
+                mutable: false,
+                ty: Type::Named("T".to_string()),
+            }],
+            return_type: Type::Named("T".to_string()),
+            contracts: FunctionContracts::default(),
+            body: vec![Stmt::TailExpr(Expr::Var("x".to_string()))],
+            low_ir: None,
+        });
+        module.functions.push(Function {
+            id: FunctionId(1),
+            visibility: Visibility::Public,
+            name: "caller".to_string(),
+            generics: vec![],
+            receiver: ReceiverKind::None,
+            is_unsafe: false,
+            is_const: false,
+            is_extern_c: false,
+            parameters: vec![Parameter {
+                id: ValueId(0),
+                name: "v".to_string(),
+                mutable: false,
+                ty: Type::u64(),
+            }],
+            return_type: Type::u64(),
+            contracts: FunctionContracts::default(),
+            body: vec![
+                Stmt::IfLet {
+                    pattern: Pattern::Ident { name: "y".to_string(), mutable: false },
+                    expr: Expr::Var("v".to_string()),
+                    then_branch: vec![Stmt::Return(Some(Expr::Call {
+                        callee: "id".to_string(),
+                        type_args: vec![Type::u64()],
+                        args: vec![Expr::Var("y".to_string())],
+                    }))],
+                    else_branch: None,
+                },
+                Stmt::TailExpr(Expr::Literal(Literal::Unsigned(0))),
+            ],
+            low_ir: None,
+        });
+
+        IfLetLoweringPass.run(&mut module).unwrap();
+        assert!(matches!(module.functions[1].body[0], Stmt::Match { .. }));
+
+        let diags = MonomorphizationPass.run(&mut module).unwrap();
+        assert_eq!(diags.len(), 1);
+        assert!(module.functions.iter().any(|f| f.name == "id_u64" && f.return_type == Type::u64()));
     }
 }

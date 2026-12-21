@@ -1,4 +1,4 @@
-// RattleBridge Interactive Lab — Automated Deterministic & Differential Verification Suite (18 tests)
+// RattleBridge Interactive Lab — Automated Deterministic & Differential Verification Suite (24 tests)
 // Runnable both in Node.js (`node lab/test_suite.js`) AND inside the browser Lab UI.
 
 (function (globalScope) {
@@ -300,11 +300,96 @@ pub fn classify_status(code: u32) -> u32
           assert(bazel.includes('load("@rattle//bazel:rules.bzl", "rattle_library")') && bazel.includes('"@rattle//library/core"'), "invalid BUILD.bazel");
         },
       },
+      {
+        name: "16. v0.4.0 Tuple Structs (`CapabilityId(pub u64)`), `type` Aliases & `extern \"C\" fn`",
+        run() {
+          const src = `
+#![no_std]
+pub type PhysAddr = u64;
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct CapabilityId(pub u64);
+
+#[no_mangle]
+pub extern "C" fn kernel_entry(addr: PhysAddr) -> u64 {
+    addr
+}
+`;
+          const res = Engine.compile(src, { direction: "rust-to-rattle-plain" });
+          assert(res.ok, "compile failed: " + res.error);
+          const rt = res.files.find((f) => f.path === "src/lib.rt").content;
+          assert(rt.includes("pub type PhysAddr = u64;"), "missing type alias");
+          assert(rt.includes("pub struct CapabilityId(pub u64);"), "missing tuple struct");
+          assert(rt.includes('pub extern "C" fn kernel_entry(addr: PhysAddr) -> u64'), "missing extern C fn");
+        },
+      },
+      {
+        name: "17. v0.4.0 IfLetLoweringPass (`if let` -> `match`, `while let` -> `loop { match ... }`)",
+        run() {
+          const src = `
+pub fn process(opt: Option<u64>) -> u64 {
+    if let Some(pid) = opt {
+        return pid;
+    }
+    while let Some(next) = opt {
+        return next;
+    }
+    0
+}
+`;
+          const res = Engine.compile(src, { direction: "rust-to-rattle-plain", lowerIfLet: true });
+          assert(res.ok, "compile failed");
+          const rt = res.files.find((f) => f.path === "src/lib.rt").content;
+          assert(!rt.includes("if let ") && !rt.includes("while let "), "if let / while let not lowered");
+          assert(rt.includes("match opt {") && rt.includes("Some(pid) =>") && rt.includes("loop {"), "canonical match/loop missing");
+        },
+      },
+      {
+        name: "18. v0.4.0 Generic MonomorphizationPass (`clamp::<u64>` -> `clamp_u64`) + Differential Proof",
+        run() {
+          const src = `
+#![no_std]
+pub fn clamp<T>(val: T, max: T) -> T {
+    if val > max { max } else { val }
+}
+pub fn clamp_page(off: u64, lim: u64) -> u64 {
+    clamp::<u64>(off, lim)
+}
+`;
+          const res = Engine.compile(src, { direction: "rust-to-rattle-plain", monomorphize: true });
+          assert(res.ok, "compile failed: " + res.error);
+          const rt = res.files.find((f) => f.path === "src/lib.rt").content;
+          assert(rt.includes("pub fn clamp_u64(val: u64, max: u64) -> u64"), "missing monomorphized clamp_u64");
+          assert(rt.includes("clamp_u64(off, lim)"), "call site not rewritten to clamp_u64");
+          const diff = Engine.differentialVerify(src, { direction: "rust-to-rattle-plain", monomorphize: true });
+          assert(diff.ok && diff.functionsVerified === 1 && diff.totalVectors >= 6 && diff.mismatches === 0, "monomorphized differential failed");
+        },
+      },
+      {
+        name: "19. v0.4.0 Bidirectional ZiqaKernel Capability Check (`if let` -> `match`) Differential Proof",
+        run() {
+          const src = `
+#![no_std]
+#[no_mangle]
+pub extern "C" fn ziqa_cap_check(held: u64, required: u64) -> bool {
+    if let 0 = required {
+        return true;
+    }
+    (held & required) == required
+}
+`;
+          const diff = Engine.differentialVerify(src, { direction: "rust-to-rattle-plain", lowerIfLet: true });
+          assert(diff.ok && diff.functionsVerified === 1 && diff.totalVectors >= 6 && diff.mismatches === 0, "ziqa_cap_check differential failed");
+          const res = Engine.compile(src, { direction: "rust-to-rattle-plain", lowerIfLet: true });
+          const rt = res.files.find((f) => f.path === "src/lib.rt").content;
+          const rev = Engine.compile(rt, { direction: "rattle-to-rust" });
+          assert(rev.ok && rev.files.find((f) => f.path === "src/lib.rs").content.includes('extern "C" fn ziqa_cap_check'), "reverse round-trip failed");
+        },
+      },
     ];
 
     if (fsExamples) {
       tests.push({
-        name: "16. Real Repo Example: examples/kernel-subsystem/{bitmap.rs, gdt.rs} -> Native Rattle",
+        name: "20. Real Repo Example: examples/kernel-subsystem/{bitmap.rs, gdt.rs} -> Native Rattle",
         run() {
           const r1 = Engine.compile(fsExamples.bitmap, { direction: "rust-to-rattle-plain", lowerTry: true, moduleName: "bitmap" });
           assert(r1.ok, "bitmap.rs failed: " + r1.error);
@@ -315,7 +400,7 @@ pub fn classify_status(code: u32) -> u32
         },
       });
       tests.push({
-        name: "17. Real Repo Example: examples/verified-math/src/lib.rt -> Pure #![no_std] Rust + Differential Proof",
+        name: "21. Real Repo Example: examples/verified-math/src/lib.rt -> Pure #![no_std] Rust + Differential Proof",
         run() {
           const res = Engine.compile(fsExamples.verifiedMath, { direction: "rattle-to-rust", moduleName: "verified_math" });
           assert(res.ok, "verified-math failed: " + res.error);
@@ -324,7 +409,7 @@ pub fn classify_status(code: u32) -> u32
         },
       });
       tests.push({
-        name: "18. Real Repo Example: examples/capability-kernel/src/lib.rs (Union + Packed IDT + Contract Synthesis + 25-Vector Differential Proof)",
+        name: "22. Real Repo Example: examples/capability-kernel/src/lib.rs (Union + Packed IDT + 25-Vector Differential Proof)",
         run() {
           const res = Engine.compile(fsExamples.capKernel, {
             direction: "rust-to-rattle-plain",
@@ -348,6 +433,58 @@ pub fn classify_status(code: u32) -> u32
             moduleName: "capability_kernel",
           });
           assert(diff.ok && diff.functionsVerified === 4 && diff.totalVectors >= 25 && diff.mismatches === 0, "capability-kernel differential failed");
+        },
+      });
+      tests.push({
+        name: "23. REAL ZiqaKernel Stress Test: ziqafs/types.rs (`#[repr(C, packed)]` 136-byte Inode + BlockHeader + const assert)",
+        run() {
+          const src = fsExamples.ziqaFsTypes || fsExamples.ziqaPatterns;
+          const res = Engine.compile(src, { direction: "rust-to-rattle-plain", lowerPacked: true, moduleName: "ziqafs_types" });
+          assert(res.ok, "ziqafs types.rs failed: " + res.error);
+          const rt = res.files.find((f) => f.path === "src/lib.rt").content;
+          assert(rt.includes("pub raw: [u8; 136]"), "expected exact 136-byte packed Inode layout");
+          assert(rt.includes("pub fn read_checksum(&self) -> u32") && rt.includes("pub fn write_size(&mut self, value: u32)"), "missing Inode LE accessors");
+          assert(rt.includes("#[repr(u8)]") && rt.includes("pub enum JournalOp"), "missing #[repr(u8)] JournalOp");
+          if (fsExamples.ziqaFsTypes) {
+            assert(rt.includes("pub raw: [u8; 4]"), "missing 4-byte BlockHeader lowering");
+          }
+        },
+      });
+      tests.push({
+        name: "24. REAL ZiqaKernel Stress Test: capability/mod.rs + examples/ziqa-kernel-patterns (Tuple Struct, if let, for &x, Monomorphization + Diff Verify)",
+        run() {
+          if (fsExamples.ziqaCapMod) {
+            const capRes = Engine.compile(fsExamples.ziqaCapMod, {
+              direction: "rust-to-rattle-plain",
+              lowerIfLet: true,
+              moduleName: "ziqa_capability",
+            });
+            assert(capRes.ok, "ziqa capability/mod.rs failed: " + capRes.error);
+            const capRt = capRes.files.find((f) => f.path === "src/lib.rt").content;
+            assert(capRt.includes("pub struct CapabilityId(pub u64);"), "missing CapabilityId tuple struct");
+            assert(!capRt.includes("if let "), "if let should be lowered to canonical match in capability/mod.rs");
+            assert(capRt.includes("for &target_id in (&descendants)"), "missing for &target_id loop");
+            assert(capRt.includes("crate::println!("), "missing path-qualified crate::println! macro");
+          }
+          const patRes = Engine.compile(fsExamples.ziqaPatterns, {
+            direction: "rust-to-rattle-plain",
+            lowerPacked: true,
+            lowerIfLet: true,
+            monomorphize: true,
+            synthContracts: true,
+            moduleName: "ziqa_patterns",
+          });
+          assert(patRes.ok, "ziqa-kernel-patterns failed: " + patRes.error);
+          const patRt = patRes.files.find((f) => f.path === "src/lib.rt").content;
+          assert(patRt.includes("pub raw: [u8; 136]") && patRt.includes("pub fn clamp_val_u64"), "ziqa patterns lowering incomplete");
+          const diff = Engine.differentialVerify(fsExamples.ziqaPatterns, {
+            direction: "rust-to-rattle-plain",
+            lowerPacked: true,
+            lowerIfLet: true,
+            monomorphize: true,
+            moduleName: "ziqa_patterns",
+          });
+          assert(diff.ok && diff.functionsVerified === 2 && diff.totalVectors >= 12 && diff.mismatches === 0, "ziqa-kernel-patterns differential failed");
         },
       });
     }
@@ -376,17 +513,21 @@ pub fn classify_status(code: u32) -> u32
       const fs = require("fs");
       const path = require("path");
       const root = path.resolve(__dirname, "..");
+      const readIfExists = (p) => (fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null);
       const fsExamples = {
         bitmap: fs.readFileSync(path.join(root, "examples/kernel-subsystem/src/bitmap.rs"), "utf8"),
         gdt: fs.readFileSync(path.join(root, "examples/kernel-subsystem/src/gdt.rs"), "utf8"),
         verifiedMath: fs.readFileSync(path.join(root, "examples/verified-math/src/lib.rt"), "utf8"),
         capKernel: fs.readFileSync(path.join(root, "examples/capability-kernel/src/lib.rs"), "utf8"),
+        ziqaPatterns: fs.readFileSync(path.join(root, "examples/ziqa-kernel-patterns/src/lib.rs"), "utf8"),
+        ziqaFsTypes: readIfExists("/gcs/workspace/connectors/github/types.rs"),
+        ziqaCapMod: readIfExists("/gcs/workspace/connectors/github/mod.rs"),
       };
       const summary = runAllTests(fsExamples);
       for (const r of summary.results) {
         console.log(`${r.ok ? "[PASS]" : "[FAIL]"} ${r.name} (${r.ms}ms)${r.error ? " -> " + r.error : ""}`);
       }
-      console.log(`\nRattleBridge Lab Suite v0.3.0: ${summary.passed}/${summary.total} PASSED`);
+      console.log(`\nRattleBridge Lab Suite v0.4.0: ${summary.passed}/${summary.total} PASSED`);
       process.exit(summary.failed === 0 ? 0 : 1);
     }
     module.exports = { runAllTests };

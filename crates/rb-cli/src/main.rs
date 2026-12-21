@@ -1,8 +1,8 @@
-//! `rbridge` — RattleBridge v0.3.0 Command-Line Interface
+//! `rbridge` — RattleBridge v0.4.0 Command-Line Interface
 //!
 //! Commands:
-//! - `rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--fold-consts] [--synth-contracts] [--cache <dir>]`
-//! - `rbridge convert-project <project_dir>     [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try]`
+//! - `rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize] [--fold-consts] [--synth-contracts] [--cache <dir>]`
+//! - `rbridge convert-project <project_dir>     [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize]`
 //! - `rbridge verify          <file.rs>`        (Differential Execution Verification: Original Rust IR == Translated Rattle IR!)
 //! - `rbridge inspect         <file.rs|file.rt>`
 //! - `rbridge audit           <file.rs|file.rt> [--caps <capabilities.toml>]`
@@ -19,9 +19,9 @@ use rb_core::{
 use rb_ir::{format_module_ir, OverflowBehavior};
 use rb_lowering::{
     audit_module, ConstantFoldingPass, ContentAddressedCache, ContractSynthesisPass,
-    DeadCodeEliminationPass, IncludeBytesMaterializerPass, OverflowPolicyPass,
-    OwnershipLoweringPass, PackedStructLoweringPass, StaticMutLoweringPass, TargetKind,
-    TryOperatorLoweringPass, TypeNormalizationPass, UnionLoweringPass,
+    DeadCodeEliminationPass, IfLetLoweringPass, IncludeBytesMaterializerPass, MonomorphizationPass,
+    OverflowPolicyPass, OwnershipLoweringPass, PackedStructLoweringPass, StaticMutLoweringPass,
+    TargetKind, TryOperatorLoweringPass, TypeNormalizationPass, UnionLoweringPass,
 };
 use rb_rattle_frontend::RattleFrontend;
 use rb_rust_frontend::RustFrontend;
@@ -31,14 +31,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-const RBRIDGE_VERSION: &str = "0.3.0";
+const RBRIDGE_VERSION: &str = "0.4.0";
 
 fn print_usage() {
     eprintln!(
         "RattleBridge (rbridge) v{RBRIDGE_VERSION} — Unified Bidirectional Rust <-> Rattle Compiler Infrastructure\n\n\
          USAGE:\n\
-         \x20 rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--fold-consts] [--synth-contracts] [--cache <dir>]\n\
-         \x20 rbridge convert-project <cargo_dir>       [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try]\n\
+         \x20 rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize] [--fold-consts] [--synth-contracts] [--cache <dir>]\n\
+         \x20 rbridge convert-project <cargo_dir>       [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize]\n\
          \x20 rbridge verify          <file.rs>         (Run Differential Execution Equivalence Verifier)\n\
          \x20 rbridge inspect         <file.rs|file.rt>\n\
          \x20 rbridge audit           <file.rs|file.rt> [--caps <capabilities.toml>]\n\
@@ -123,6 +123,8 @@ struct ConvertFlags {
     out_dir: Option<PathBuf>,
     enable_dce: bool,
     lower_try: bool,
+    lower_if_let: bool,
+    monomorphize: bool,
     lower_packed: bool,
     lower_unions: bool,
     lower_static_mut: bool,
@@ -141,6 +143,8 @@ fn cmd_convert(path: &Path, flags: &ConvertFlags) -> BridgeResult<()> {
         &flags.dialect,
         if flags.enable_dce { "dce=1" } else { "dce=0" },
         if flags.lower_try { "try=1" } else { "try=0" },
+        if flags.lower_if_let { "iflet=1" } else { "iflet=0" },
+        if flags.monomorphize { "mono=1" } else { "mono=0" },
         if flags.lower_packed { "pack=1" } else { "pack=0" },
         if flags.lower_unions { "union=1" } else { "union=0" },
         if flags.lower_static_mut { "smut=1" } else { "smut=0" },
@@ -201,6 +205,12 @@ fn cmd_convert(path: &Path, flags: &ConvertFlags) -> BridgeResult<()> {
     if flags.lower_try {
         pipeline.add_pass(Box::new(TryOperatorLoweringPass));
     }
+    if flags.lower_if_let {
+        pipeline.add_pass(Box::new(IfLetLoweringPass));
+    }
+    if flags.monomorphize {
+        pipeline.add_pass(Box::new(MonomorphizationPass));
+    }
     if flags.fold_consts {
         pipeline.add_pass(Box::new(ConstantFoldingPass));
     }
@@ -240,6 +250,8 @@ fn cmd_convert_project(dir: &Path, flags: &ConvertFlags) -> BridgeResult<()> {
         lower_packed: flags.lower_packed,
         lower_static_mut: flags.lower_static_mut,
         lower_try: flags.lower_try,
+        lower_if_let: flags.lower_if_let,
+        monomorphize: flags.monomorphize,
         enable_dce: flags.enable_dce,
     };
     let result = convert_project(dir, &opts)?;
@@ -278,6 +290,8 @@ fn parse_convert_flags(args: &[String], default_target: &str) -> ConvertFlags {
         out_dir: None,
         enable_dce: false,
         lower_try: false,
+        lower_if_let: true,
+        monomorphize: false,
         lower_packed: true,
         lower_unions: true,
         lower_static_mut: true,
@@ -306,6 +320,9 @@ fn parse_convert_flags(args: &[String], default_target: &str) -> ConvertFlags {
             }
             "--dce" => { flags.enable_dce = true; i += 1; }
             "--lower-try" => { flags.lower_try = true; i += 1; }
+            "--lower-if-let" => { flags.lower_if_let = true; i += 1; }
+            "--no-lower-if-let" => { flags.lower_if_let = false; i += 1; }
+            "--monomorphize" => { flags.monomorphize = true; i += 1; }
             "--fold-consts" => { flags.fold_consts = true; i += 1; }
             "--no-fold-consts" => { flags.fold_consts = false; i += 1; }
             "--synth-contracts" => { flags.synth_contracts = true; i += 1; }

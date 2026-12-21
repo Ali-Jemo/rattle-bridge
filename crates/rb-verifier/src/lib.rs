@@ -1,4 +1,4 @@
-//! Deterministic RBIR Evaluator & Differential Verification Engine (`rb-verifier`) v0.3.0
+//! Deterministic RBIR Evaluator & Differential Verification Engine (`rb-verifier`) v0.4.0
 //!
 //! Proves semantic equivalence between Original Rust and Translated Rattle (and vice versa)
 //! by executing BOTH the source RBIR and the re-parsed generated target RBIR over concrete
@@ -11,9 +11,9 @@ use rb_ir::{
     UnaryOperator,
 };
 use rb_lowering::{
-    ConstantFoldingPass, OverflowPolicyPass, OwnershipLoweringPass, PackedStructLoweringPass,
-    StaticMutLoweringPass, TargetKind, TryOperatorLoweringPass, TypeNormalizationPass,
-    UnionLoweringPass,
+    ConstantFoldingPass, IfLetLoweringPass, MonomorphizationPass, OverflowPolicyPass,
+    OwnershipLoweringPass, PackedStructLoweringPass, StaticMutLoweringPass, TargetKind,
+    TryOperatorLoweringPass, TypeNormalizationPass, UnionLoweringPass,
 };
 use rb_rattle_frontend::RattleFrontend;
 use rb_rust_frontend::RustFrontend;
@@ -232,7 +232,7 @@ impl<'a> Evaluator<'a> {
                 };
                 Ok(EvalValue::Uint(masked))
             }
-            Expr::Call { callee, args } => {
+            Expr::Call { callee, args, .. } => {
                 let mut evaluated = Vec::new();
                 for a in args {
                     evaluated.push(self.eval_expr(a, env)?);
@@ -325,6 +325,19 @@ impl<'a> Evaluator<'a> {
                         Flow::Continue | Flow::None => {}
                     }
                 },
+                Stmt::WhileLet { pattern, expr, body } => loop {
+                    let val = self.eval_expr(expr, env)?;
+                    let mut local = env.clone();
+                    if !Self::matches_pattern(pattern, &val, &mut local) {
+                        break;
+                    }
+                    let (flow, _) = self.eval_block(body, &mut local)?;
+                    match flow {
+                        Flow::Return(v) => return Ok((Flow::Return(v.clone()), v)),
+                        Flow::Break => break,
+                        Flow::Continue | Flow::None => {}
+                    }
+                },
                 Stmt::For { var, iter, body } => {
                     if let Expr::Range { start, end, inclusive } = iter {
                         let s = match start {
@@ -360,6 +373,21 @@ impl<'a> Evaluator<'a> {
                 Stmt::If { condition, then_branch, else_branch } => {
                     if Self::as_bool(&self.eval_expr(condition, env)?)? {
                         let (flow, v) = self.eval_block(then_branch, env)?;
+                        if !matches!(flow, Flow::None) {
+                            return Ok((flow, v));
+                        }
+                    } else if let Some(eb) = else_branch {
+                        let (flow, v) = self.eval_block(eb, env)?;
+                        if !matches!(flow, Flow::None) {
+                            return Ok((flow, v));
+                        }
+                    }
+                }
+                Stmt::IfLet { pattern, expr, then_branch, else_branch } => {
+                    let val = self.eval_expr(expr, env)?;
+                    let mut local = env.clone();
+                    if Self::matches_pattern(pattern, &val, &mut local) {
+                        let (flow, v) = self.eval_block(then_branch, &mut local)?;
                         if !matches!(flow, Flow::None) {
                             return Ok((flow, v));
                         }
@@ -468,7 +496,7 @@ impl DifferentialReport {
 }
 
 fn is_scalar_u64_fn(f: &rb_ir::Function) -> bool {
-    if f.receiver != ReceiverKind::None || f.is_unsafe {
+    if f.receiver != ReceiverKind::None || f.is_unsafe || !f.generics.is_empty() {
         return false;
     }
     f.parameters.iter().all(|p| {
@@ -521,6 +549,8 @@ pub fn differential_verify_rust_to_rattle(
         Box::new(UnionLoweringPass),
         Box::new(StaticMutLoweringPass),
         Box::new(TryOperatorLoweringPass),
+        Box::new(IfLetLoweringPass),
+        Box::new(MonomorphizationPass),
         Box::new(ConstantFoldingPass),
         Box::new(TypeNormalizationPass::new(TargetKind::PlainRattle)),
         Box::new(OverflowPolicyPass::new(OverflowBehavior::Panic)),

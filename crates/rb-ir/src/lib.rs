@@ -336,8 +336,17 @@ pub struct StructDef {
     pub generics: Vec<GenericParam>,
     pub repr: ReprKind,
     pub derives: Vec<String>,
+    pub is_tuple: bool,
     pub fields: Vec<FieldDef>,
     pub ghost_fields: Vec<GhostFieldDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAliasDef {
+    pub visibility: Visibility,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub target: Type,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,6 +530,7 @@ pub enum Expr {
     },
     Call {
         callee: String,
+        type_args: Vec<Type>,
         args: Vec<Expr>,
     },
     MacroCall {
@@ -585,6 +595,11 @@ pub enum Stmt {
         condition: Expr,
         body: Vec<Stmt>,
     },
+    WhileLet {
+        pattern: Pattern,
+        expr: Expr,
+        body: Vec<Stmt>,
+    },
     For {
         var: String,
         iter: Expr,
@@ -597,6 +612,12 @@ pub enum Stmt {
     Continue,
     If {
         condition: Expr,
+        then_branch: Vec<Stmt>,
+        else_branch: Option<Vec<Stmt>>,
+    },
+    IfLet {
+        pattern: Pattern,
+        expr: Expr,
         then_branch: Vec<Stmt>,
         else_branch: Option<Vec<Stmt>>,
     },
@@ -626,6 +647,7 @@ pub struct Function {
     pub receiver: ReceiverKind,
     pub is_unsafe: bool,
     pub is_const: bool,
+    pub is_extern_c: bool,
     pub parameters: Vec<Parameter>,
     pub return_type: Type,
     pub contracts: FunctionContracts,
@@ -648,6 +670,7 @@ pub struct Module {
     pub is_binary: bool,
     pub submodules: Vec<(Visibility, String)>,
     pub imports: Vec<String>,
+    pub type_aliases: Vec<TypeAliasDef>,
     pub structs: Vec<StructDef>,
     pub unions: Vec<UnionDef>,
     pub enums: Vec<EnumDef>,
@@ -952,7 +975,7 @@ impl LowBuilder {
                 });
                 Operand::Value(dst)
             }
-            Expr::Call { callee, args } => {
+            Expr::Call { callee, args, .. } => {
                 let lowered_args: Vec<Operand> = args.iter().map(|a| self.lower_expr(a)).collect();
                 let dst = self.fresh_val(None);
                 self.emit(Instruction::Call {
@@ -1187,6 +1210,27 @@ impl LowBuilder {
                     self.loop_stack.pop();
                     self.switch_to(exit_bb);
                 }
+                Stmt::WhileLet { pattern, expr, body } => {
+                    let cond_bb = self.fresh_block();
+                    let body_bb = self.fresh_block();
+                    let exit_bb = self.fresh_block();
+                    self.terminate(Terminator::Jump(cond_bb));
+                    self.switch_to(cond_bb);
+                    let disc = self.lower_expr(expr);
+                    self.terminate(Terminator::Switch {
+                        discriminant: disc,
+                        targets: vec![(pattern.format_rust_like(), body_bb)],
+                        otherwise: exit_bb,
+                    });
+                    self.loop_stack.push((cond_bb, exit_bb));
+                    self.switch_to(body_bb);
+                    self.lower_stmts(body);
+                    if !self.is_terminated() {
+                        self.terminate(Terminator::Jump(cond_bb));
+                    }
+                    self.loop_stack.pop();
+                    self.switch_to(exit_bb);
+                }
                 Stmt::For { var, iter, body } => {
                     let iter_op = self.lower_expr(iter);
                     let header_bb = self.fresh_block();
@@ -1266,6 +1310,30 @@ impl LowBuilder {
                         self.terminate(Terminator::Jump(join_bb));
                     }
 
+                    self.switch_to(join_bb);
+                }
+                Stmt::IfLet { pattern, expr, then_branch, else_branch } => {
+                    let disc = self.lower_expr(expr);
+                    let then_bb = self.fresh_block();
+                    let else_bb = self.fresh_block();
+                    let join_bb = self.fresh_block();
+                    self.terminate(Terminator::Switch {
+                        discriminant: disc,
+                        targets: vec![(pattern.format_rust_like(), then_bb)],
+                        otherwise: else_bb,
+                    });
+                    self.switch_to(then_bb);
+                    self.lower_stmts(then_branch);
+                    if !self.is_terminated() {
+                        self.terminate(Terminator::Jump(join_bb));
+                    }
+                    self.switch_to(else_bb);
+                    if let Some(eb) = else_branch {
+                        self.lower_stmts(eb);
+                    }
+                    if !self.is_terminated() {
+                        self.terminate(Terminator::Jump(join_bb));
+                    }
                     self.switch_to(join_bb);
                 }
                 Stmt::Match { scrutinee, arms } => {
@@ -1374,9 +1442,10 @@ pub fn validate_module(module: &Module) -> Result<(), Vec<String>> {
 pub fn format_module_ir(module: &Module) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "module @{} (no_std={}, structs={}, enums={}, traits={}, impls={}, functions={})\n",
+        "module @{} (no_std={}, type_aliases={}, structs={}, enums={}, traits={}, impls={}, functions={})\n",
         module.name,
         module.no_std,
+        module.type_aliases.len(),
         module.structs.len(),
         module.enums.len(),
         module.traits.len(),
@@ -1384,12 +1453,22 @@ pub fn format_module_ir(module: &Module) -> String {
         module.functions.len()
     ));
 
+    for ta in &module.type_aliases {
+        out.push_str(&format!(
+            "  type @{}{} = {}\n",
+            ta.name,
+            format_generics(&ta.generics),
+            ta.target.format_rust_like()
+        ));
+    }
+
     for s in &module.structs {
         out.push_str(&format!(
-            "  struct @{}{} [repr={:?}] {{\n",
+            "  struct @{}{} [repr={:?}, tuple={}] {{\n",
             s.name,
             format_generics(&s.generics),
-            s.repr
+            s.repr,
+            s.is_tuple
         ));
         for f in &s.fields {
             out.push_str(&format!("    {}: {}\n", f.name, f.ty.format_rust_like()));
@@ -1471,6 +1550,7 @@ mod tests {
             receiver: ReceiverKind::None,
             is_unsafe: false,
             is_const: false,
+            is_extern_c: false,
             parameters: vec![Parameter {
                 id: ValueId(0),
                 name: "x".to_string(),

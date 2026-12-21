@@ -1,12 +1,12 @@
-//! Rust Frontend for RattleBridge (`rb-rust-frontend`) v0.2.0
+//! Rust Frontend for RattleBridge (`rb-rust-frontend`) v0.4.0
 //!
 //! Full recursive-descent lexer + parser into unified RBIR (`rb_ir::Module`), supporting:
-//! - `#![no_std]`, `mod foo;`, `use ...;`, `const`, `static` / `static mut`
-//! - Generics `<T: Copy + Drop>` on structs, enums, traits, impl blocks, and functions
-//! - `struct`, `enum`, `trait` (incl. Rattle `ghost` members), `impl` & `impl Trait for Type`
-//! - Method receivers (`&self`, `&mut self`, `self`, `mut self`, `&pin mut self`)
-//! - `let`/`let mut`, assignments, `if`/`else`, `while`, `for x in a..b`, `loop`, `match`
-//! - Ranges (`..`, `..=`), `?` try-operator, closures (`|x| ...`), macro calls (`include_bytes!`)
+//! - `#![no_std]`, `mod foo;`, `use ...;`, `type Alias<T> = ...;`, `const`, `static` / `static mut`
+//! - Generics `<T: Copy + Drop>` on structs, enums, traits, impl blocks, type aliases, and functions
+//! - Braced/tuple/unit `struct`, `union`, `enum`, `trait` (incl. Rattle `ghost`), `impl` & `impl Trait for Type`
+//! - `extern "C" fn`, `const fn`, `unsafe fn`, method receivers (`&self`, `&mut self`, `&pin mut self`)
+//! - `let`/`let mut`, `if`/`if let`, `while`/`while let`, `for &x in iter`, `loop`, `match`, scoped `{ ... }` blocks
+//! - Ranges (`..`, `..=`), `?` try-operator, closures (`|x| ...`), turbofish `::<T>`, path macros (`crate::println!`)
 //! - Automatic detection of Rattle-incompatible features for downstream lowering & auditing.
 
 use rb_core::{BridgeError, BridgeResult, Frontend};
@@ -15,7 +15,7 @@ use rb_ir::{
     FeatureUsage, FieldDef, Function, FunctionContracts, FunctionId, GenericParam, GhostFieldDef,
     ImplBlock, Literal, MatchArm, Module, Mutability, OverflowBehavior, Parameter, Pattern,
     ReceiverKind, ReprKind, SourceLanguage, StaticDef, Stmt, StructDef, TraitDef, TraitMethodSig,
-    Type, TypeId, UnaryOperator, UnionDef, ValueId, Visibility,
+    Type, TypeAliasDef, TypeId, UnaryOperator, UnionDef, ValueId, Visibility,
 };
 
 // ============================================================================
@@ -569,6 +569,26 @@ impl<'a> Parser<'a> {
                         let start = self.peek().start;
                         let mut depth = 0usize;
                         while !self.at_eof() {
+                            if self.check(&TokenKind::Shr) {
+                                if depth >= 2 {
+                                    let t = self.advance();
+                                    depth -= 2;
+                                    if depth == 0 {
+                                        bound.push_str(&self.src[start..t.end]);
+                                        break;
+                                    }
+                                } else {
+                                    let end_one = self.tokens[self.pos].start + 1;
+                                    self.tokens[self.pos].kind = TokenKind::Gt;
+                                    self.tokens[self.pos].start = end_one;
+                                    depth = depth.saturating_sub(1);
+                                    if depth == 0 {
+                                        bound.push_str(&self.src[start..end_one]);
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
                             let t = self.advance();
                             if t.kind == TokenKind::Lt {
                                 depth += 1;
@@ -592,7 +612,12 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect(&TokenKind::Gt)?;
+        if self.check(&TokenKind::Shr) {
+            self.tokens[self.pos].kind = TokenKind::Gt;
+            self.tokens[self.pos].start += 1;
+        } else {
+            self.expect(&TokenKind::Gt)?;
+        }
         Ok(params)
     }
 
@@ -663,6 +688,8 @@ impl<'a> Parser<'a> {
                     });
                 }
                 module.imports.push(path);
+            } else if self.check_kw("type") {
+                module.type_aliases.push(self.parse_type_alias(vis)?);
             } else if self.check_kw("struct") {
                 module.structs.push(self.parse_struct(vis, attrs)?);
             } else if self.check_kw("enum") {
@@ -677,7 +704,11 @@ impl<'a> Parser<'a> {
                 module.consts.push(self.parse_const(vis)?);
             } else if self.check_kw("static") {
                 module.statics.push(self.parse_static(vis)?);
-            } else if self.check_kw("fn") || self.check_kw("unsafe") || self.is_const_fn() {
+            } else if self.check_kw("fn")
+                || self.check_kw("unsafe")
+                || self.check_kw("extern")
+                || self.is_const_fn()
+            {
                 let f = self.parse_function(vis, attrs)?;
                 if f.name == "main" {
                     module.is_binary = true;
@@ -702,7 +733,22 @@ impl<'a> Parser<'a> {
 
     fn is_const_fn(&self) -> bool {
         self.check_kw("const")
-            && (matches!(&self.peek_n(1).kind, TokenKind::Ident(s) if s == "fn" || s == "unsafe"))
+            && (matches!(&self.peek_n(1).kind, TokenKind::Ident(s) if s == "fn" || s == "unsafe" || s == "extern"))
+    }
+
+    fn parse_type_alias(&mut self, visibility: Visibility) -> BridgeResult<TypeAliasDef> {
+        self.expect_kw("type")?;
+        let name = self.expect_ident()?;
+        let generics = self.parse_generics()?;
+        self.expect(&TokenKind::Eq)?;
+        let target = self.parse_type()?;
+        self.expect(&TokenKind::Semi)?;
+        Ok(TypeAliasDef {
+            visibility,
+            name,
+            generics,
+            target,
+        })
     }
 
     fn parse_outer_attrs(&mut self) -> BridgeResult<ParsedAttrs> {
@@ -765,6 +811,56 @@ impl<'a> Parser<'a> {
         let name = self.expect_ident()?;
         let generics = self.parse_generics()?;
         self.skip_where_clause();
+
+        if self.eat(&TokenKind::LParen) {
+            let mut fields = Vec::new();
+            let mut idx = 0usize;
+            while !self.check(&TokenKind::RParen) && !self.at_eof() {
+                let fvis = self.parse_visibility();
+                let fty = self.parse_type()?;
+                fields.push(FieldDef {
+                    visibility: fvis,
+                    name: idx.to_string(),
+                    ty: fty,
+                });
+                idx += 1;
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+            self.expect(&TokenKind::Semi)?;
+            let id = TypeId(self.next_type_id);
+            self.next_type_id += 1;
+            return Ok(StructDef {
+                id,
+                visibility,
+                name,
+                generics,
+                repr: attrs.repr,
+                derives: attrs.derives,
+                is_tuple: true,
+                fields,
+                ghost_fields: Vec::new(),
+            });
+        }
+
+        if self.eat(&TokenKind::Semi) {
+            let id = TypeId(self.next_type_id);
+            self.next_type_id += 1;
+            return Ok(StructDef {
+                id,
+                visibility,
+                name,
+                generics,
+                repr: attrs.repr,
+                derives: attrs.derives,
+                is_tuple: false,
+                fields: Vec::new(),
+                ghost_fields: Vec::new(),
+            });
+        }
+
         self.expect(&TokenKind::LBrace)?;
         let mut fields = Vec::new();
         let mut ghost_fields = Vec::new();
@@ -796,6 +892,7 @@ impl<'a> Parser<'a> {
             generics,
             repr: attrs.repr,
             derives: attrs.derives,
+            is_tuple: false,
             fields,
             ghost_fields,
         })
@@ -1131,6 +1228,13 @@ impl<'a> Parser<'a> {
     fn parse_function(&mut self, visibility: Visibility, attrs: ParsedAttrs) -> BridgeResult<Function> {
         let is_const = self.eat_kw("const");
         let is_unsafe = self.eat_kw("unsafe");
+        let mut is_extern_c = false;
+        if self.eat_kw("extern") {
+            is_extern_c = true;
+            if matches!(self.peek().kind, TokenKind::Str(_)) {
+                self.advance();
+            }
+        }
         self.expect_kw("fn")?;
         let name = self.expect_ident()?;
         let generics = self.parse_generics()?;
@@ -1156,6 +1260,7 @@ impl<'a> Parser<'a> {
             receiver,
             is_unsafe,
             is_const,
+            is_extern_c,
             parameters,
             return_type,
             contracts,
@@ -1164,6 +1269,24 @@ impl<'a> Parser<'a> {
         };
         func.low_ir = Some(lower_to_low_ir(&func));
         Ok(func)
+    }
+
+    fn parse_type_args(&mut self) -> BridgeResult<Vec<Type>> {
+        self.expect(&TokenKind::Lt)?;
+        let mut args = Vec::new();
+        while !self.check(&TokenKind::Gt) && !self.check(&TokenKind::Shr) && !self.at_eof() {
+            args.push(self.parse_type()?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        if self.check(&TokenKind::Shr) {
+            self.tokens[self.pos].kind = TokenKind::Gt;
+            self.tokens[self.pos].start += 1;
+        } else {
+            self.expect(&TokenKind::Gt)?;
+        }
+        Ok(args)
     }
 
     fn parse_type(&mut self) -> BridgeResult<Type> {
@@ -1245,6 +1368,26 @@ impl<'a> Parser<'a> {
             let start = self.peek().start;
             let mut depth = 0usize;
             while !self.at_eof() {
+                if self.check(&TokenKind::Shr) {
+                    if depth >= 2 {
+                        let t = self.advance();
+                        depth -= 2;
+                        if depth == 0 {
+                            full.push_str(&self.src[start..t.end]);
+                            break;
+                        }
+                    } else {
+                        let end_one = self.tokens[self.pos].start + 1;
+                        self.tokens[self.pos].kind = TokenKind::Gt;
+                        self.tokens[self.pos].start = end_one;
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            full.push_str(&self.src[start..end_one]);
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 let t = self.advance();
                 if t.kind == TokenKind::Lt {
                     depth += 1;
@@ -1316,12 +1459,26 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Return(Some(val)));
         }
         if self.eat_kw("while") {
+            if self.eat_kw("let") {
+                let pattern = self.parse_pattern()?;
+                self.expect(&TokenKind::Eq)?;
+                let expr = self.parse_expr_no_struct()?;
+                let body = self.parse_block()?;
+                return Ok(Stmt::WhileLet { pattern, expr, body });
+            }
             let condition = self.parse_expr_no_struct()?;
             let body = self.parse_block()?;
             return Ok(Stmt::While { condition, body });
         }
         if self.eat_kw("for") {
-            let var = self.expect_ident()?;
+            let mut prefix = String::new();
+            if self.eat(&TokenKind::And) {
+                prefix.push('&');
+                if self.eat_kw("mut") {
+                    prefix.push_str("mut ");
+                }
+            }
+            let var = format!("{prefix}{}", self.expect_ident()?);
             self.expect_kw("in")?;
             let iter = self.parse_expr_no_struct()?;
             let body = self.parse_block()?;
@@ -1382,6 +1539,8 @@ impl<'a> Parser<'a> {
 
         if self.eat(&TokenKind::Semi) {
             Ok(Stmt::Expr(expr))
+        } else if matches!(expr, Expr::Block(_)) && !self.check(&TokenKind::RBrace) {
+            Ok(Stmt::Expr(expr))
         } else {
             Ok(Stmt::TailExpr(expr))
         }
@@ -1407,6 +1566,28 @@ impl<'a> Parser<'a> {
 
     fn parse_if_stmt(&mut self) -> BridgeResult<Stmt> {
         self.expect_kw("if")?;
+        if self.eat_kw("let") {
+            let pattern = self.parse_pattern()?;
+            self.expect(&TokenKind::Eq)?;
+            let expr = self.parse_expr_no_struct()?;
+            let then_branch = self.parse_block()?;
+            let else_branch = if self.eat_kw("else") {
+                if self.check_kw("if") {
+                    Some(vec![self.parse_if_stmt()?])
+                } else {
+                    Some(self.parse_block()?)
+                }
+            } else {
+                None
+            };
+            self.eat(&TokenKind::Semi);
+            return Ok(Stmt::IfLet {
+                pattern,
+                expr,
+                then_branch,
+                else_branch,
+            });
+        }
         let condition = self.parse_expr_no_struct()?;
         let then_branch = self.parse_block()?;
         let else_branch = if self.eat_kw("else") {
@@ -1472,6 +1653,11 @@ impl<'a> Parser<'a> {
     fn parse_single_pattern(&mut self) -> BridgeResult<Pattern> {
         let tok = self.peek().clone();
         match tok.kind {
+            TokenKind::And => {
+                self.advance();
+                let _ = self.eat_kw("mut");
+                self.parse_single_pattern()
+            }
             TokenKind::Int(v) => {
                 self.advance();
                 Ok(Pattern::Literal(Literal::Unsigned(v)))
@@ -1705,6 +1891,10 @@ impl<'a> Parser<'a> {
                     }
                     _ => self.expect_ident()?,
                 };
+                if self.check(&TokenKind::ColonColon) && matches!(self.peek_n(1).kind, TokenKind::Lt) {
+                    self.advance();
+                    let _ = self.parse_type_args()?;
+                }
                 if self.eat(&TokenKind::LParen) {
                     let args = self.parse_arg_list()?;
                     expr = Expr::MethodCall {
@@ -1876,17 +2066,29 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 self.advance();
+                let mut segs = vec![name.clone()];
+                let mut type_args = Vec::new();
+                while self.eat(&TokenKind::ColonColon) {
+                    if self.check(&TokenKind::Lt) {
+                        type_args = self.parse_type_args()?;
+                    } else {
+                        segs.push(self.expect_ident()?);
+                    }
+                }
+                let full_name = segs.join("::");
+
                 if self.eat(&TokenKind::Bang) {
-                    if name == "asm" {
+                    let base_macro = segs.last().map(|s| s.as_str()).unwrap_or("");
+                    if base_macro == "asm" {
                         self.features.push(FeatureUsage {
                             feature: "asm_macro".to_string(),
-                            location: format!("line {}: asm!(...)", tok.line),
+                            location: format!("line {}: {full_name}!(...)", tok.line),
                             detail: "Rattle does not support Rust's `asm!` macro; use `asm fn`".to_string(),
                         });
-                    } else if name == "include_bytes" || name == "include_str" {
+                    } else if base_macro == "include_bytes" || base_macro == "include_str" {
                         self.features.push(FeatureUsage {
                             feature: "include_bytes".to_string(),
-                            location: format!("line {}: {name}!(...)", tok.line),
+                            location: format!("line {}: {full_name}!(...)", tok.line),
                             detail: "Rattle lacks include_bytes!/include_str!; materialize into const array".to_string(),
                         });
                     }
@@ -1899,18 +2101,12 @@ impl<'a> Parser<'a> {
                     } else {
                         String::new()
                     };
-                    return Ok(Expr::MacroCall { name, raw_args });
+                    return Ok(Expr::MacroCall { name: full_name, raw_args });
                 }
-
-                let mut segs = vec![name.clone()];
-                while self.eat(&TokenKind::ColonColon) {
-                    segs.push(self.expect_ident()?);
-                }
-                let full_name = segs.join("::");
 
                 if self.eat(&TokenKind::LParen) {
                     let args = self.parse_arg_list()?;
-                    return Ok(Expr::Call { callee: full_name, args });
+                    return Ok(Expr::Call { callee: full_name, type_args, args });
                 }
 
                 if allow_struct && self.check(&TokenKind::LBrace) {
