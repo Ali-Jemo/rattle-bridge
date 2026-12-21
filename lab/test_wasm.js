@@ -22,8 +22,8 @@ async function main() {
     console.log(`[PASS] ${name} (${Date.now() - t0}ms)`);
   }
 
-  check("01. WASM version is 0.7.0", () => {
-    assert.strictEqual(rb.version(), "0.7.0");
+  check("01. WASM version is 1.0.0", () => {
+    assert.strictEqual(rb.version(), "1.0.0");
   });
 
   check("02. WASM Rust -> Rattle (ZiqaKernel patterns + TypeResolution + Monomorphization + PackedStruct)", () => {
@@ -39,7 +39,7 @@ async function main() {
     assert(rt.content.includes("pub fn clamp_val_u64"), "expected monomorphized clamp_val_u64");
   });
 
-  check("03. WASM Shift-Bound & Array-Index Contract Synthesis (v0.7.0)", () => {
+  check("03. WASM Shift-Bound & Array-Index Contract Synthesis", () => {
     const src = `
 #![no_std]
 pub fn read_slot(table: [u64; 16], idx: usize, shift: u64) -> u64 {
@@ -65,7 +65,7 @@ pub fn read_slot(table: [u64; 16], idx: usize, shift: u64) -> u64 {
     assert(!rs.includes("if (a < b)"), "expected clean top-level condition without redundant parens");
   });
 
-  check("05. WASM Bidirectional Differential Verification (Rust -> Rattle & Rattle -> Rust)", () => {
+  check("05. WASM Bidirectional Differential Verification + Adversarial Vectors + SHA-256 Certificate", () => {
     const allocSrc = fs.readFileSync(
       path.join(__dirname, "../examples/kernel-allocator/src/lib.rs"),
       "utf8"
@@ -74,6 +74,7 @@ pub fn read_slot(table: [u64; 16], idx: usize, shift: u64) -> u64 {
     assert.strictEqual(repA.ok, true, repA.error);
     assert.strictEqual(repA.mismatches, 0);
     assert(repA.total_vectors >= 30);
+    assert.strictEqual(repA.certificate_sha256.length, 64);
 
     const rtSrc = fs.readFileSync(
       path.join(__dirname, "../examples/verified-math/src/lib.rt"),
@@ -83,6 +84,7 @@ pub fn read_slot(table: [u64; 16], idx: usize, shift: u64) -> u64 {
     assert.strictEqual(repB.ok, true, repB.error);
     assert.strictEqual(repB.mismatches, 0);
     assert.strictEqual(repB.functions_verified, 4);
+    assert.strictEqual(repB.certificate_sha256.length, 64);
   });
 
   check("06. WASM Compatibility Audit", () => {
@@ -95,8 +97,7 @@ pub fn read_slot(table: [u64; 16], idx: usize, shift: u64) -> u64 {
     assert(rep.summary.length > 20);
   });
 
-
-  check("07. WASM MMIO Driver (const generics + unsafe block + raw ptr nonnull contract + structured AnTT)", () => {
+  check("07. WASM MMIO Driver (const generics + unsafe block + raw ptr nonnull + authentic AnTT record syntax)", () => {
     const src = fs.readFileSync(
       path.join(__dirname, "../examples/mmio-driver/src/lib.rs"),
       "utf8"
@@ -108,10 +109,42 @@ pub fn read_slot(table: [u64; 16], idx: usize, shift: u64) -> u64 {
     assert(rt.includes("pub raw: [u8; 16]"), "expected 16-byte lowered DmaDescriptor via PhysAddr alias");
     assert(rt.includes("reg ≢ null"), `expected raw pointer nonnull contract in:\n${rt}`);
     assert(rt.includes("shift < 64"), `expected shift < 64 contract in:\n${rt}`);
-    assert(proofs.includes(":= default_tactic"), "expected structured AnTT proof obligation");
+    assert(proofs.includes("= record {"), "expected authentic AnTT record proof definition");
+    assert(proofs.includes("returns = λ known. grind_qf"), "expected authentic AnTT grind_qf tactic");
+    assert(!proofs.includes(":="), "AnTT must not emit invalid := syntax");
   });
 
-  console.log(`\nRattleBridge WASM Suite v0.7.0: ${passed}/7 PASSED`);
+  check("08. WASM Abstract-Interpretation Prover (Interval × TNum × RelationalOrder + SHA-256 Certificate)", () => {
+    const rtSrc = fs.readFileSync(
+      path.join(__dirname, "../examples/verified-math/src/lib.rt"),
+      "utf8"
+    );
+    const res = rb.prove(rtSrc, true);
+    assert.strictEqual(res.ok, true, res.error);
+    assert.strictEqual(res.certificate.sha256.length, 64);
+    assert(res.certificate.discharged >= 1, `expected >= 1 discharged obligation, got ${res.certificate.discharged}`);
+    const pageSrc = `
+#![no_std]
+pub fn page_align_down(addr: u64) -> u64 {
+    addr & 0xFFFFFFFFFFFFF000
+}
+pub fn classify(x: u64) -> u64 {
+    match x {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    }
+}
+`;
+    const res2 = rb.prove(pageSrc, false);
+    assert.strictEqual(res2.ok, true, res2.error);
+    const alignFn = res2.certificate.functions.find((f) => f.name === "page_align_down");
+    assert(alignFn && alignFn.ensures.some((e) => e.includes("4095")), `expected page alignment ensures in ${JSON.stringify(alignFn)}`);
+    const clsFn = res2.certificate.functions.find((f) => f.name === "classify");
+    assert(clsFn && clsFn.ensures.some((e) => e.includes("result ≤ 2") || e.includes("result <= 2")), `expected result <= 2 in ${JSON.stringify(clsFn)}`);
+  });
+
+  console.log(`\nRattleBridge WASM Suite v1.0.0: ${passed}/8 PASSED`);
 }
 
 main().catch((err) => {

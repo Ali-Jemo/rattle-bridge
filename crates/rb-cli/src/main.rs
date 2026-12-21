@@ -1,4 +1,4 @@
-//! `rbridge` — RattleBridge v0.7.0 Command-Line Interface
+//! `rbridge` — RattleBridge v1.0.0 Command-Line Interface
 //!
 //! Commands:
 //! - `rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize] [--fold-consts] [--synth-contracts] [--cache <dir>]`
@@ -31,7 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-const RBRIDGE_VERSION: &str = "0.7.0";
+const RBRIDGE_VERSION: &str = "1.0.0";
 
 fn print_usage() {
     eprintln!(
@@ -39,6 +39,7 @@ fn print_usage() {
          USAGE:\n\
          \x20 rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize] [--fold-consts] [--synth-contracts] [--cache <dir>]\n\
          \x20 rbridge convert-project <cargo_dir>       [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize]\n\
+         \x20 rbridge prove           <file.rs|file.rt> [--json] (Run Abstract-Interpretation Prover & SHA-256 Certificate)\n\
          \x20 rbridge verify          <file.rs|file.rt> (Run Bidirectional Differential Execution Verifier)\n\
          \x20 rbridge inspect         <file.rs|file.rt>\n\
          \x20 rbridge audit           <file.rs|file.rt> [--caps <capabilities.toml>]\n\
@@ -96,6 +97,20 @@ fn cmd_audit(path: &Path, caps_path: Option<&Path>) -> BridgeResult<()> {
     };
     let report = audit_module(&module, &caps);
     println!("{}", report.format_summary());
+    Ok(())
+}
+
+fn cmd_prove(path: &Path, as_json: bool) -> BridgeResult<()> {
+    let frontend = select_frontend(path);
+    let mut module = frontend.analyze_file(path)?;
+    let _ = rb_core::CompilerPass::run(&TypeResolutionPass, &mut module);
+    let _ = rb_core::CompilerPass::run(&ConstantFoldingPass, &mut module);
+    let cert = rb_analysis::analyze_module(&module);
+    if as_json {
+        println!("{}", cert.to_json());
+    } else {
+        println!("{}", cert.format_summary());
+    }
     Ok(())
 }
 
@@ -370,6 +385,13 @@ fn run() -> BridgeResult<()> {
                 }
             }
             cmd_audit(Path::new(file), caps.as_deref())
+        }
+        "prove" => {
+            let file = args
+                .get(1)
+                .ok_or_else(|| BridgeError::new("usage: rbridge prove <file.rs|file.rt> [--json]"))?;
+            let as_json = args.iter().skip(2).any(|a| a == "--json");
+            cmd_prove(Path::new(file), as_json)
         }
         "verify" => {
             let file = args

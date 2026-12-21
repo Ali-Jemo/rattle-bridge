@@ -1,4 +1,4 @@
-//! Deterministic RBIR Evaluator & Bidirectional Differential Verification Engine (`rb-verifier`) v0.5.0
+//! Deterministic RBIR Evaluator & Bidirectional Differential Verification Engine (`rb-verifier`) v1.0.0
 //!
 //! Proves semantic equivalence in BOTH directions:
 //! - Direction A (`differential_verify_rust_to_rattle`): Original Rust RBIR == Re-parsed Rattle RBIR
@@ -672,7 +672,11 @@ pub struct DifferentialReport {
     pub module_name: String,
     pub functions_verified: usize,
     pub total_vectors: usize,
+    pub adversarial_vectors: usize,
     pub mismatches: usize,
+    pub discharged_obligations: usize,
+    pub total_obligations: usize,
+    pub certificate_sha256: String,
     pub cases: Vec<DiffCaseResult>,
 }
 
@@ -682,7 +686,9 @@ impl DifferentialReport {
         out.push_str(&format!("RattleBridge Differential Verification — `{}`\n", self.module_name));
         out.push_str("────────────────────────────────────────────────────\n");
         out.push_str(&format!("Functions verified:   {}\n", self.functions_verified));
-        out.push_str(&format!("Test vectors run:     {}\n", self.total_vectors));
+        out.push_str(&format!("Test vectors run:     {} ({} adversarial)\n", self.total_vectors, self.adversarial_vectors));
+        out.push_str(&format!("Proof obligations:    {}/{} statically discharged\n", self.discharged_obligations, self.total_obligations));
+        out.push_str(&format!("Certificate SHA-256:  {}\n", self.certificate_sha256));
         out.push_str(&format!("Semantic mismatches:  {}\n", self.mismatches));
         out.push_str(&format!(
             "Verdict:              {}\n",
@@ -775,17 +781,42 @@ fn run_differential_comparison(
     rattle_mod: &Module,
     source_mod: &Module,
 ) -> DifferentialReport {
+    let cert = rb_analysis::analyze_module(source_mod);
     let mut cases = Vec::new();
     let mut functions_verified = 0usize;
+    let mut adversarial_vectors = 0usize;
     let mut mismatches = 0usize;
 
-    // 1. Verify top-level pure scalar functions
+    // 1. Verify top-level pure scalar functions (default + branch-guided adversarial vectors)
     for f in &source_mod.functions {
         if !is_scalar_u64_fn(f) {
             continue;
         }
         functions_verified += 1;
-        for vec_in in default_vectors(f.parameters.len()) {
+        let mut vectors = default_vectors(f.parameters.len());
+        if let Some(fa) = cert.functions.iter().find(|fa| fa.name == f.name) {
+            for adv in &fa.adversarial_vectors {
+                if adv.len() == f.parameters.len() {
+                    let ev_vec: Vec<EvalValue> = f
+                        .parameters
+                        .iter()
+                        .zip(adv.iter())
+                        .map(|(p, &v)| {
+                            if matches!(p.ty, Type::Bool) {
+                                EvalValue::Bool(v != 0)
+                            } else {
+                                EvalValue::Uint(v)
+                            }
+                        })
+                        .collect();
+                    if !vectors.contains(&ev_vec) {
+                        vectors.push(ev_vec);
+                        adversarial_vectors += 1;
+                    }
+                }
+            }
+        }
+        for vec_in in vectors {
             let rust_out = eval_function(rust_mod, &f.name, &vec_in);
             let rattle_out = eval_function(rattle_mod, &f.name, &vec_in);
             let matched = rust_out == rattle_out;
@@ -846,7 +877,11 @@ fn run_differential_comparison(
         module_name: module_name.to_string(),
         functions_verified,
         total_vectors: cases.len(),
+        adversarial_vectors,
         mismatches,
+        discharged_obligations: cert.discharged_obligations,
+        total_obligations: cert.total_obligations,
+        certificate_sha256: cert.certificate_sha256,
         cases,
     }
 }

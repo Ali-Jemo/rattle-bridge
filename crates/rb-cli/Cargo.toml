@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 rb-ir = { path = "../rb-ir" }
 rb-core = { path = "../rb-core" }
+rb-analysis = { path = "../rb-analysis" }
 rb-rust-frontend = { path = "../rb-rust-frontend" }
 rb-rattle-frontend = { path = "../rb-rattle-frontend" }
 rb-lowering = { path = "../rb-lowering" }

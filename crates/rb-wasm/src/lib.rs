@@ -1,4 +1,4 @@
-//! Zero-Dependency WebAssembly Engine (`rb-wasm`) v0.7.0
+//! Zero-Dependency WebAssembly Engine (`rb-wasm`) v1.0.0
 //!
 //! Exposes the real Rust RattleBridge compiler & differential verifier directly
 //! to browsers and Node.js via a minimal C-ABI linear-memory interface (no `wasm-bindgen`
@@ -20,7 +20,7 @@ use rb_verifier::{differential_verify_rattle_to_rust, differential_verify_rust_t
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 
-const RB_WASM_VERSION: &str = "0.7.0";
+const RB_WASM_VERSION: &str = "1.0.0";
 
 thread_local! {
     static LAST_RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -174,12 +174,33 @@ pub fn verify_json(source: &str, is_rattle: bool) -> String {
     };
     match res {
         Ok(rep) => format!(
-            "{{\"ok\":true,\"functions_verified\":{},\"total_vectors\":{},\"mismatches\":{},\"summary\":\"{}\"}}",
+            "{{\"ok\":true,\"functions_verified\":{},\"total_vectors\":{},\"adversarial_vectors\":{},\"mismatches\":{},\"discharged_obligations\":{},\"total_obligations\":{},\"certificate_sha256\":\"{}\",\"summary\":\"{}\"}}",
             rep.functions_verified,
             rep.total_vectors,
+            rep.adversarial_vectors,
             rep.mismatches,
+            rep.discharged_obligations,
+            rep.total_obligations,
+            json_escape(&rep.certificate_sha256),
             json_escape(&rep.format_summary())
         ),
+        Err(e) => json_err(&e.message),
+    }
+}
+
+pub fn prove_json(source: &str, is_rattle: bool) -> String {
+    let parsed = if is_rattle {
+        RattleFrontend::new().analyze_source("wasm_module", source)
+    } else {
+        RustFrontend::new().analyze_source("wasm_module", source)
+    };
+    match parsed {
+        Ok(mut module) => {
+            let _ = rb_core::CompilerPass::run(&TypeResolutionPass, &mut module);
+            let _ = rb_core::CompilerPass::run(&ConstantFoldingPass, &mut module);
+            let cert = rb_analysis::analyze_module(&module);
+            format!("{{\"ok\":true,\"version\":\"{}\",\"summary\":\"{}\",\"certificate\":{}}}", RB_WASM_VERSION, json_escape(&cert.format_summary()), cert.to_json())
+        }
         Err(e) => json_err(&e.message),
     }
 }
@@ -259,6 +280,15 @@ pub extern "C" fn rb_verify(ptr: *const u8, len: usize, is_rattle: u32) -> *cons
 }
 
 #[no_mangle]
+pub extern "C" fn rb_prove(ptr: *const u8, len: usize, is_rattle: u32) -> *const u8 {
+    let json = match unsafe { read_utf8(ptr, len) } {
+        Ok(src) => prove_json(src, is_rattle != 0),
+        Err(e) => json_err(&e),
+    };
+    store_result(json)
+}
+
+#[no_mangle]
 pub extern "C" fn rb_audit(ptr: *const u8, len: usize) -> *const u8 {
     let json = match unsafe { read_utf8(ptr, len) } {
         Ok(src) => audit_json(src),
@@ -303,5 +333,10 @@ pub fn saturating_sub_u64(a: u64, b: u64) -> u64
         let ver_b = verify_json(rt_src, true);
         assert!(ver_b.contains("\"ok\":true"));
         assert!(ver_b.contains("\"mismatches\":0"));
+
+        let proof = prove_json(rt_src, true);
+        assert!(proof.contains("\"ok\":true"));
+        assert!(proof.contains("\"sha256\":"));
+        assert!(proof.contains("\"discharged\":1"));
     }
 }

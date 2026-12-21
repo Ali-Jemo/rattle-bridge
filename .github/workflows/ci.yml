@@ -16,27 +16,39 @@ jobs:
       - name: Run Interactive Lab 24-test deterministic + differential verification suite (Node.js)
         run: node lab/test_suite.js
 
-      - name: Install Rust stable toolchain (with bare-metal x86_64-unknown-none target)
+      - name: Install Rust stable toolchain (with bare-metal x86_64-unknown-none & wasm32 targets)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-none, wasm32-unknown-unknown
 
-      - name: Run full workspace unit & E2E tests (11 crates)
-        run: cargo test --workspace --verbose
+      - name: Run full workspace unit & E2E tests (13 crates, zero warnings)
+        run: cargo test --workspace --all-targets --verbose
 
-      - name: Smoke-test rbridge Differential Execution Verification (`rbridge verify`)
+      - name: Verify bare-metal #![no_std] runtime (rattle-core-rs) on x86_64-unknown-none
+        run: cargo check -p rattle-core-rs --target x86_64-unknown-none
+
+      - name: Smoke-test rbridge Formal Abstract-Interpretation Prover (`rbridge prove`)
+        run: |
+          cargo run --bin rbridge -- prove examples/kernel-allocator/src/lib.rs
+          cargo run --bin rbridge -- prove examples/capability-kernel/src/lib.rs
+          cargo run --bin rbridge -- prove examples/ziqa-kernel-patterns/src/lib.rs
+          cargo run --bin rbridge -- prove examples/mmio-driver/src/lib.rs
+          cargo run --bin rbridge -- prove examples/verified-math/src/lib.rt --json
+
+      - name: Smoke-test rbridge Bidirectional Differential Execution Verification (`rbridge verify`)
         run: |
           cargo run --bin rbridge -- verify examples/kernel-allocator/src/lib.rs
           cargo run --bin rbridge -- verify examples/capability-kernel/src/lib.rs
           cargo run --bin rbridge -- verify examples/ziqa-kernel-patterns/src/lib.rs
           cargo run --bin rbridge -- verify examples/verified-math/src/lib.rt
 
-      - name: Smoke-test rbridge audit, IfLet lowering, Monomorphization & contract synthesis
+      - name: Smoke-test rbridge audit, lowering, contract synthesis & authentic AnTT proof emission
         run: |
           cargo run --bin rbridge -- audit examples/ziqa-kernel-patterns/src/lib.rs --caps targets/rattle/capabilities.toml
           cargo run --bin rbridge -- convert examples/ziqa-kernel-patterns/src/lib.rs --to rattle --dialect plain --lower-if-let --monomorphize --synth-contracts --fold-consts --out /tmp/out-ziqa-rattle
           grep -q "pub raw: \[u8; 136\]" /tmp/out-ziqa-rattle/src/lib.rt
           grep -q "pub fn clamp_val_u64" /tmp/out-ziqa-rattle/src/lib.rt
+          grep -q "returns = λ known. grind_qf" /tmp/out-ziqa-rattle/proofs/Lib.antt
           cargo run --bin rbridge -- convert examples/capability-kernel/src/lib.rs --to rattle --dialect plain --synth-contracts --fold-consts --out /tmp/out-cap-rattle
           test -f /tmp/out-cap-rattle/proofs/Invariants.antt
 
@@ -63,7 +75,7 @@ jobs:
           cargo run --bin rbridge -- convert examples/kernel-allocator/src/lib.rs --to rattle --cache /tmp/rb-cache --out /tmp/out-cached-2
           cargo run --bin rbridge -- cache-stats /tmp/rb-cache
 
-      - name: Build rb-wasm (wasm32-unknown-unknown) & run Node.js WASM verification suite
+      - name: Build rb-wasm (wasm32-unknown-unknown) & run Node.js WASM verification suite (8/8)
         run: |
           cargo build -p rb-wasm --target wasm32-unknown-unknown --release
           cp target/wasm32-unknown-unknown/release/rb_wasm.wasm lab/rattle_bridge.wasm

@@ -1,32 +1,34 @@
-# RattleBridge (`rbridge`) v0.7.0
+# RattleBridge (`rbridge`) v1.0.0
 
-**Unified Bidirectional Language Infrastructure between Rust (`#![no_std]` / OS Kernels) and Anthropic's Rattle (`anthropics/rattle`).**
+**Unified Bidirectional Language Infrastructure & Formal Verification Engine between Rust (`#![no_std]` / OS Kernels) and Anthropic's Rattle (`anthropics/rattle`).**
 
-RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure with **zero external crate dependencies**, an automated **Differential Execution Verification Engine (`rbridge verify`)**, and a live **Interactive Compiler Lab (`lab/`)** — with **no FFI, no runtime bindings, and no interpreter at runtime**:
+RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure with **zero external crate dependencies**, a **Relational Reduced-Product Abstract-Interpretation Prover (`rb-analysis` / `rbridge prove`)**, a **Branch-Guided Adversarial Differential Verification Engine (`rb-verifier` / `rbridge verify`)**, and a live **WebAssembly Compiler Lab (`lab/`)** — with **no FFI, no runtime bindings, and no interpreter at runtime**:
 
-1. **Direction A — Rust (Cargo) ──▶ Native Rattle (Bazel `.rt` + AnTT):** Translates real `#![no_std]` Rust OS kernel modules (including tuple structs, `type` aliases, `extern "C" fn`, `if let`/`while let`, `for &x`, turbofish `::<T>`, path-qualified macros, `#[repr(C, packed)]`, `union`, `static mut`, `#[repr(C)]` enums, `include_bytes!`, and `?`) into native Anthropic Rattle crates (`BUILD.bazel`, `MODULE.bazel`, `.rt` files, `specs/Lib.antt`, `proofs/Lib.antt`, `proofs/Invariants.antt`) with deep semantic lowering, generic monomorphization, constant folding, and automatic Rattle contract synthesis.
-2. **Direction B — Verified Rattle (`.rt`) ──▶ Pure `#![no_std]` Rust (Ring-0 Kernel Ready):** Erases `ghost` invariants, `impl Model`, `prove!`, and AnTT contracts into auditable doc-comments (`@rattle_requires`, `@rattle_ensures`, `@rattle_invariant`), emitting pure `#![no_std]` Rust that `rustc` compiles directly into bare-metal targets (`x86_64-unknown-none`).
-3. **Differential Equivalence Verifier (`rbridge verify`):** Evaluates the original Rust RBIR and the translated & re-parsed Rattle RBIR side-by-side on boundary test vectors to verify **0 semantic mismatches (`Output A == Output B`)**.
+1. **Direction A — Rust (Cargo) ──▶ Native Rattle (Bazel `.rt` + Authentic AnTT):** Translates real `#![no_std]` Rust OS kernel modules (including const-generic arrays `[T; N]`, `unsafe { ... }` blocks, raw pointers, tuple structs, `type` aliases, `extern "C" fn`, `if let`/`while let`, `for &x`, turbofish `::<T>`, `#[repr(C, packed)]`, `union`, `static mut`, `#[repr(C)]` enums, `include_bytes!`, and `?`) into native Anthropic Rattle crates (`BUILD.bazel`, `MODULE.bazel`, `.rt` files, `specs/Lib.antt`, `proofs/Lib.antt` using authentic `record { returns = λ known. grind_qf }` AnTT syntax, and `proofs/Invariants.antt`) with deep semantic lowering, generic monomorphization, constant folding, and automatic Rattle contract synthesis.
+2. **Direction B — Verified Rattle (`.rt`) ──▶ Pure `#![no_std]` Rust (Ring-0 Kernel Ready):** Erases `ghost` invariants, `impl Model`, `prove!`, and AnTT contracts into auditable doc-comments (`@rattle_requires`, `@rattle_ensures`, `@rattle_invariant`), emitting zero-warning `#![no_std]` Rust that `rustc` compiles directly into bare-metal targets (`x86_64-unknown-none`).
+3. **Formal Abstract-Interpretation Prover (`rbridge prove` / `rb_prove` WASM):** Runs a zero-dependency **Relational Reduced Product (`IntervalU × IntervalS × TNum × RelationalOrder`)** with Linux-eBPF-grade tristate bitmask tracking (`TNum`), delayed widening ($k=2$) with OS-kernel thresholds, 2-pass narrowing, and path-sensitive guard refinement to statically discharge safety obligations (`NoAddOverflow`, `NoSubUnderflow`, `NoMulOverflow`, `DivByZero`, `ShiftInBounds`, `ArrayBounds`, `Alignment`), synthesize tight `ensures` postconditions, and emit deterministic **SHA-256 Verification Certificates**.
+4. **Branch-Guided Adversarial Differential Verifier (`rbridge verify`):** Combines boundary test vectors with adversarial inputs harvested from `rb-analysis` symbolic path environments, evaluating original and translated RBIR side-by-side to verify **0 semantic mismatches (`Output A == Output B`)**.
 
 ---
 
-## Workspace Crates (`v0.7.0` — 12 Crates, 0 External Dependencies)
+## Workspace Crates (`v1.0.0` — 13 Crates, 0 External Dependencies)
 
 | Crate / Folder | Responsibility |
 |---|---|
-| `crates/rb-ir` | Two-level unified IR (`RBIR-H` braced/tuple structs, `type` aliases, `union`, `enum`, `trait`, `impl`, generics/turbofish, `if let`/`while let`, `match`, `for`, closures, `extern "C"`, contracts + `RBIR-L` CFG/SSA `BasicBlock`s & `OwnershipOp`), validator, IR printer |
+| `crates/rb-ir` | Two-level unified IR (`RBIR-H` braced/tuple structs, const-generic arrays `[T; N]`, `unsafe` blocks, `type` aliases, `union`, `enum`, `trait`, `impl`, generics/turbofish, `if let`/`while let`, `match`, `for`, closures, `extern "C"`, contracts + `RBIR-L` CFG/SSA `BasicBlock`s & `OwnershipOp`), validator, IR printer |
 | `crates/rb-core` | `Frontend`, `Backend`, `CompilerPass`, `CompilerPipeline`, `TargetCapabilities` TOML parser, `Diagnostic`, `CompatibilityReport` |
-| `crates/rb-rust-frontend` | Recursive-descent `#![no_std]` Rust OS kernel lexer & parser (stress-tested on real ZiqaFS & ZiqaKernel Capability modules) |
+| `crates/rb-rust-frontend` | Recursive-descent `#![no_std]` Rust OS kernel lexer & parser (stress-tested on real ZiqaFS, ZiqaKernel Capability & MMIO driver modules) |
 | `crates/rb-rattle-frontend` | Native `.rt` Rattle parser (`#[total]`, `requires`/`ensures`, `ghost` fields/members, `impl Model`, `prove!`) |
-| `crates/rb-lowering` | `PackedStruct` (LE read+write), `Union` (LE read+write), `StaticMut`, `TryOperator`, `IfLetLowering`, `Monomorphization`, `IncludeBytes`, `ConstantFolding`, `TypeResolution`, `ContractSynthesis`, `TypeNormalization`, `OverflowPolicy`, `Ownership`, `DCE`, `ContentAddressedCache` |
-| `crates/rb-backend-rattle` | Native Anthropic Rattle generator (`BUILD.bazel`, `src/*.rt`, `specs/Lib.antt`, `proofs/Lib.antt`, `proofs/Invariants.antt`) |
-| `crates/rb-backend-rust` | Pure `#![no_std]` Rust generator erasing Rattle ghost/proof layers for Ring-0 kernel integration |
+| `crates/rb-lowering` | `PackedStruct` (LE read+write), `Union` (LE read+write), `StaticMut`, `TryOperator`, `IfLetLowering`, `Monomorphization`, `IncludeBytes`, `ConstantFolding`, `TypeResolution`, `ContractSynthesis` (div-by-zero, shift bounds, array bounds, raw pointer nonnull), `TypeNormalization`, `OverflowPolicy`, `Ownership`, `DCE`, `ContentAddressedCache` |
+| `crates/rb-analysis` | **Relational Reduced-Product Abstract-Interpretation Engine (`IntervalU × IntervalS × TNum × RelationalOrder`)**: bitvector transfer functions (`W8`..`W128`), delayed widening + narrowing, path-sensitive guard refinement, static obligation discharge, tight postcondition synthesis, adversarial vector harvesting, and pure-Rust SHA-256 `VerificationCertificate` |
+| `crates/rb-backend-rattle` | Native Anthropic Rattle generator (`BUILD.bazel`, `src/*.rt`, `specs/Lib.antt`, authentic AnTT `proofs/Lib.antt` with `record { returns = λ known. grind_qf }`, `proofs/Invariants.antt`) |
+| `crates/rb-backend-rust` | Pure `#![no_std]` Rust generator erasing Rattle ghost/proof layers for zero-warning Ring-0 kernel integration |
 | `crates/rb-cargo` | Multi-file Cargo project converter (`Cargo.toml` parser, recursive `mod` tree resolution, AOT macro expansion hook) |
-| `crates/rb-verifier` | Bidirectional RBIR interpreter (`Rust <-> Rattle`) supporting scalars, structs, arrays, tuples & `impl` methods (`rbridge verify`) |
+| `crates/rb-verifier` | Bidirectional RBIR interpreter (`Rust <-> Rattle`) fused with `rb-analysis` adversarial vectors & SHA-256 certificates (`rbridge verify`) |
 | `crates/rattle-core-rs` | Zero-cost `#![no_std]` Rust runtime (`Slot<T>`, `Seen<T>`, `MaybeNan<T>`, `Simd<T, N>`) |
-| `crates/rb-cli` | `rbridge` CLI (`convert`, `convert-project`, `verify`, `inspect`, `audit`, `init`, `cache-stats`) |
-| `crates/rb-wasm` | Zero-dependency `wasm32-unknown-unknown` C-ABI engine exposing the real Rust compiler & verifier to browsers and Node.js (`lab/rattle_bridge.wasm`) |
-| `lab/` | Interactive Browser Compiler Lab (`index.html`, `engine.js`, 24-test `test_suite.js`, GitHub Pages workflow) |
+| `crates/rb-cli` | `rbridge` CLI (`prove`, `verify`, `convert`, `convert-project`, `inspect`, `audit`, `init`, `cache-stats`) |
+| `crates/rb-wasm` | Zero-dependency `wasm32-unknown-unknown` C-ABI engine exposing the real Rust compiler, prover (`rb_prove`), and verifier to browsers and Node.js (`lab/rattle_bridge.wasm`) |
+| `lab/` | Interactive Browser Compiler Lab (`index.html`, `wasm_bridge.js`, `rattle_bridge.wasm`, 8-test `test_wasm.js`, 24-test `test_suite.js`, GitHub Pages workflow) |
 | `compatibility/rrcl` | Native Rattle Rust Compatibility Library (`BUILD.bazel` + `src/lib.rt`) |
 
 ---
@@ -34,13 +36,18 @@ RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure wi
 ## Quick Start
 
 ```bash
-# Run all 12-crate Rust unit & E2E tests
-cargo test --workspace
+# Run all 13-crate Rust unit & E2E tests (zero warnings)
+cargo test --workspace --all-targets
 
-# Run the 24-test Lab verification & differential suite (Node.js)
+# Run the Real Rust WebAssembly test suite (8/8) & Interactive Lab suite (24/24)
+node lab/test_wasm.js
 node lab/test_suite.js
 
-# Run Bidirectional Differential Execution Equivalence Verification (Rust -> Rattle & Rattle -> Rust)
+# Run the Formal Abstract-Interpretation Prover & generate a SHA-256 Certificate
+cargo run --bin rbridge -- prove examples/verified-math/src/lib.rt
+cargo run --bin rbridge -- prove examples/mmio-driver/src/lib.rs --json
+
+# Run Bidirectional Differential Execution Verification (with adversarial vectors + SHA-256 certificate)
 cargo run --bin rbridge -- verify examples/ziqa-kernel-patterns/src/lib.rs
 cargo run --bin rbridge -- verify examples/verified-math/src/lib.rt
 
@@ -61,11 +68,12 @@ cargo run --bin rbridge -- convert examples/verified-math/src/lib.rt --to rust -
 ## Verified Capabilities & Known Limitations
 
 ### What Is Verified End-to-End Today
-- **12-crate zero-dependency Rust workspace (`cargo test --workspace`):** Compiles with zero warnings on stable Rust (`1.100+`).
+- **13-crate zero-dependency Rust workspace (`cargo test --workspace --all-targets`):** Compiles with zero warnings on stable Rust (`1.100+`).
+- **Relational Reduced-Product Prover (`crates/rb-analysis`):** Statically discharges guarded underflow (`saturating_sub_u64`), proves page alignment (`TNum` low-12-bit zeroes), synthesizes tight return bounds (`result ≤ 2`), harvests branch-guided adversarial vectors, and produces NIST-validated SHA-256 verification certificates.
 - **Direction B (`Rattle .rt -> #![no_std] Rust`) bare-metal compilation:** Emitted Rust compiles directly with `rustc --target x86_64-unknown-none -D warnings` (zero warnings) alongside the `#![no_std]` `rattle-core-rs` crate.
-- **Unified Rust WebAssembly Engine (`crates/rb-wasm`):** Compiles to `wasm32-unknown-unknown` (`lab/rattle_bridge.wasm`, ~630 KB) and passes Node.js E2E tests (`node lab/test_wasm.js`).
+- **Unified Rust WebAssembly Engine (`crates/rb-wasm`):** Compiles to `wasm32-unknown-unknown` (`lab/rattle_bridge.wasm`) and passes all 8/8 Node.js WASM E2E tests (`node lab/test_wasm.js`).
 - **Bidirectional Differential Verifier (`rb-verifier`):** Verifies scalar functions, `struct`s, fixed-size arrays, tuples, and `impl` methods (`0 mismatches` across all repo examples).
 
 ### Current Scope & Limitations
-- **Rust Language Subset:** `rb-rust-frontend` targets clean `#![no_std]` OS-kernel subsystems (structs, enums, unions, traits, impls, generics/turbofish, `match`, `if let`/`while let`, `for`, `?`, `#[repr(packed)]`, `static mut`). It is not a full replacement for `rustc_hir` (complex lifetime elision, procedural macros, and arbitrary `unsafe` pointer arithmetic are outside current scope).
-- **External Rattle / AnTT Toolchain Validation:** Direction A (`.rt` + `BUILD.bazel` + `.antt`) is currently validated by re-parsing with `rb-rattle-frontend` and differential execution in `rb-verifier`; generated `specs/Lib.antt` and `proofs/Lib.antt` files are proof obligation skeletons rather than automatically discharged AnTT proofs.
+- **Rust Language Subset:** `rb-rust-frontend` targets clean `#![no_std]` OS-kernel subsystems (structs, const-generic arrays, enums, unions, traits, impls, generics/turbofish, `match`, `if let`/`while let`, `for`, `?`, `unsafe` blocks, `#[repr(packed)]`, `static mut`). It is not a full replacement for `rustc_hir` (complex lifetime elision, procedural macros, and arbitrary trait-solver inference are outside current scope).
+- **External Rattle / AnTT Toolchain Validation:** Direction A emits authentic Anthropic Rattle `BUILD.bazel`, `.rt`, `specs/Lib.antt`, `proofs/Lib.antt` (`record { returns = λ known. grind_qf }`), and `proofs/Invariants.antt` aligned with `anthropics/rattle`; full Bazel/AnTT kernel-checked compilation requires an external Rattle + AnTT toolchain installation.

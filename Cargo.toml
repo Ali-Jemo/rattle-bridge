@@ -6,6 +6,7 @@ members = [
     "crates/rb-rust-frontend",
     "crates/rb-rattle-frontend",
     "crates/rb-lowering",
+    "crates/rb-analysis",
     "crates/rb-backend-rattle",
     "crates/rb-backend-rust",
     "crates/rb-cargo",
@@ -16,6 +17,6 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "1.0.0"
 edition = "2021"
 license = "Apache-2.0"
