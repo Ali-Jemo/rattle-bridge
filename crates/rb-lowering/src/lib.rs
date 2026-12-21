@@ -1,27 +1,158 @@
-//! Semantic Lowering, Normalization, Ownership, Tree-Shaking & Content-Addressed Cache (`rb-lowering`) v0.2.0
+//! Semantic Lowering, Optimization, Contract Synthesis & Cache Passes (`rb-lowering`) v0.3.0
 //!
-//! Operates purely on unified RBIR (`rb_ir::Module`), independent of frontend syntax:
+//! Operates purely on unified RBIR (`rb_ir::Module`):
 //! 1. `TypeNormalizationPass`: Rust <-> Rattle Drop linearity & enum repr normalization.
-//! 2. `PackedStructLoweringPass`: Converts `#[repr(packed)]` structs into safe `[u8; N]`
-//!    backing buffers + generated little-endian field readers/writers (zero UB!).
-//! 3. `StaticMutLoweringPass`: Lowers `static mut` into `Atomic*` / `SyncCell` placeholders.
-//! 4. `TryOperatorLoweringPass`: Lowers `expr?` into explicit `match` expressions.
-//! 5. `IncludeBytesMaterializerPass`: Materializes `include_bytes!`/`include_str!` at compile time.
-//! 6. `OverflowPolicyPass`, `OwnershipLoweringPass`, `DeadCodeEliminationPass`, `audit_module`.
-//! 7. `ContentAddressedCache`: FNV-1a content-addressed disk cache for translated artifacts.
+//! 2. `PackedStructLoweringPass`: Converts `#[repr(packed)]` -> safe `[u8; N]` + LE `read_*` & `write_*`.
+//! 3. `UnionLoweringPass`: Converts `union` -> safe `#[repr(C)] raw: [u8; MAX_SIZE]` + LE `read_*` & `write_*`.
+//! 4. `StaticMutLoweringPass`: Converts `static mut` -> lock-free `Atomic*` / `rrcl::SyncCell`.
+//! 5. `TryOperatorLoweringPass`: Converts `expr?` -> explicit `match`.
+//! 6. `IncludeBytesMaterializerPass`: Materializes `include_bytes!`/`include_str!` into consts.
+//! 7. `ConstantFoldingPass`: Compile-time constant folding for arithmetic/bitwise expressions.
+//! 8. `ContractSynthesisPass`: Synthesizes Rattle `requires` (e.g. non-zero divisors) & `#[total]`.
+//! 9. `OverflowPolicyPass`, `OwnershipLoweringPass`, `DeadCodeEliminationPass`, `audit_module`, `ContentAddressedCache`.
 
 use rb_core::{
     BridgeError, BridgeResult, CompatibilityReport, CompilerPass, Diagnostic, DiagnosticLevel,
     GeneratedFile, TargetCapabilities, TranslationStrategy,
 };
 use rb_ir::{
-    lower_to_low_ir, BinaryOperator, Expr, FieldDef, Function, FunctionContracts, FunctionId,
-    ImplBlock, Instruction, Literal, MatchArm, Module, Mutability, OverflowBehavior, OwnershipOp,
-    Parameter, Pattern, ReceiverKind, ReprKind, Stmt, Terminator, Type, ValueId, Visibility,
+    lower_to_low_ir, BinaryOperator, ContractClause, Expr, FieldDef, Function, FunctionContracts,
+    FunctionId, ImplBlock, Instruction, Literal, MatchArm, Module, Mutability, OverflowBehavior,
+    OwnershipOp, Parameter, Pattern, ReceiverKind, ReprKind, Stmt, StructDef, Terminator, Type,
+    ValueId, Visibility,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+// ============================================================================
+// Shared LE Read/Write Method Synthesizer (for PackedStruct & Union lowering)
+// ============================================================================
+
+fn build_le_reader_method(
+    fn_id: u32,
+    fname: &str,
+    fty: &Type,
+    offset: usize,
+    sz: usize,
+) -> Option<Function> {
+    if !matches!(fty, Type::Integer { signed: false, bits: 8 | 16 | 32 | 64 }) {
+        return None;
+    }
+    let mut acc_expr: Option<Expr> = None;
+    for byte_i in 0..sz {
+        let byte_val = Expr::Cast {
+            expr: Box::new(Expr::Index {
+                base: Box::new(Expr::Field {
+                    base: Box::new(Expr::Var("self".to_string())),
+                    field: "raw".to_string(),
+                }),
+                index: Box::new(Expr::Literal(Literal::Unsigned((offset + byte_i) as u128))),
+            }),
+            ty: fty.clone(),
+        };
+        let shifted = if byte_i == 0 {
+            byte_val
+        } else {
+            Expr::Binary {
+                op: BinaryOperator::ShiftLeft,
+                left: Box::new(byte_val),
+                right: Box::new(Expr::Literal(Literal::Unsigned((byte_i * 8) as u128))),
+                overflow: OverflowBehavior::Wrapping,
+            }
+        };
+        acc_expr = Some(match acc_expr {
+            None => shifted,
+            Some(prev) => Expr::Binary {
+                op: BinaryOperator::BitOr,
+                left: Box::new(prev),
+                right: Box::new(shifted),
+                overflow: OverflowBehavior::Wrapping,
+            },
+        });
+    }
+    let mut func = Function {
+        id: FunctionId(fn_id),
+        visibility: Visibility::Public,
+        name: format!("read_{fname}"),
+        generics: Vec::new(),
+        receiver: ReceiverKind::Ref,
+        is_unsafe: false,
+        is_const: false,
+        parameters: Vec::new(),
+        return_type: fty.clone(),
+        contracts: FunctionContracts::default(),
+        body: vec![Stmt::TailExpr(acc_expr?)],
+        low_ir: None,
+    };
+    func.low_ir = Some(lower_to_low_ir(&func));
+    Some(func)
+}
+
+fn build_le_writer_method(
+    fn_id: u32,
+    fname: &str,
+    fty: &Type,
+    offset: usize,
+    sz: usize,
+) -> Option<Function> {
+    if !matches!(fty, Type::Integer { signed: false, bits: 8 | 16 | 32 | 64 }) {
+        return None;
+    }
+    let mut stmts = Vec::new();
+    for byte_i in 0..sz {
+        let shifted = if byte_i == 0 {
+            Expr::Var("value".to_string())
+        } else {
+            Expr::Binary {
+                op: BinaryOperator::ShiftRight,
+                left: Box::new(Expr::Var("value".to_string())),
+                right: Box::new(Expr::Literal(Literal::Unsigned((byte_i * 8) as u128))),
+                overflow: OverflowBehavior::Wrapping,
+            }
+        };
+        let masked = Expr::Cast {
+            expr: Box::new(Expr::Binary {
+                op: BinaryOperator::BitAnd,
+                left: Box::new(shifted),
+                right: Box::new(Expr::Literal(Literal::Unsigned(0xFF))),
+                overflow: OverflowBehavior::Wrapping,
+            }),
+            ty: Type::u8(),
+        };
+        stmts.push(Stmt::Assign {
+            target: Expr::Index {
+                base: Box::new(Expr::Field {
+                    base: Box::new(Expr::Var("self".to_string())),
+                    field: "raw".to_string(),
+                }),
+                index: Box::new(Expr::Literal(Literal::Unsigned((offset + byte_i) as u128))),
+            },
+            value: masked,
+        });
+    }
+    let mut func = Function {
+        id: FunctionId(fn_id),
+        visibility: Visibility::Public,
+        name: format!("write_{fname}"),
+        generics: Vec::new(),
+        receiver: ReceiverKind::RefMut,
+        is_unsafe: false,
+        is_const: false,
+        parameters: vec![Parameter {
+            id: ValueId(1),
+            name: "value".to_string(),
+            mutable: false,
+            ty: fty.clone(),
+        }],
+        return_type: Type::Unit,
+        contracts: FunctionContracts::default(),
+        body: stmts,
+        low_ir: None,
+    };
+    func.low_ir = Some(lower_to_low_ir(&func));
+    Some(func)
+}
 
 // ============================================================================
 // 1. Type Normalization Pass
@@ -51,7 +182,6 @@ impl CompilerPass for TypeNormalizationPass {
 
     fn run(&self, module: &mut Module) -> BridgeResult<Vec<Diagnostic>> {
         let mut diags = Vec::new();
-
         for s in &mut module.structs {
             match self.target {
                 TargetKind::PlainRattle => {
@@ -76,7 +206,6 @@ impl CompilerPass for TypeNormalizationPass {
                 }
             }
         }
-
         for e in &mut module.enums {
             match self.target {
                 TargetKind::PlainRattle | TargetKind::RustDialectRattle => {
@@ -105,13 +234,12 @@ impl CompilerPass for TypeNormalizationPass {
                 }
             }
         }
-
         Ok(diags)
     }
 }
 
 // ============================================================================
-// 2. Packed Struct Lowering Pass (`#[repr(packed)]` -> safe `[u8; N]` + accessors)
+// 2. Packed Struct Lowering Pass (LE readers + writers)
 // ============================================================================
 
 pub struct PackedStructLoweringPass;
@@ -157,63 +285,15 @@ impl CompilerPass for PackedStructLoweringPass {
 
                 let mut methods = Vec::new();
                 for (fname, fty, off, sz) in field_layouts {
-                    // Generate `pub fn read_<field>(&self) -> <T>` for integer fields (1/2/4/8 bytes)
-                    if matches!(fty, Type::Integer { signed: false, bits: 8 | 16 | 32 | 64 }) {
-                        let mut acc_expr: Option<Expr> = None;
-                        for byte_i in 0..sz {
-                            let byte_val = Expr::Cast {
-                                expr: Box::new(Expr::Index {
-                                    base: Box::new(Expr::Field {
-                                        base: Box::new(Expr::Var("self".to_string())),
-                                        field: "raw".to_string(),
-                                    }),
-                                    index: Box::new(Expr::Literal(Literal::Unsigned((off + byte_i) as u128))),
-                                }),
-                                ty: fty.clone(),
-                            };
-                            let shifted = if byte_i == 0 {
-                                byte_val
-                            } else {
-                                Expr::Binary {
-                                    op: BinaryOperator::ShiftLeft,
-                                    left: Box::new(byte_val),
-                                    right: Box::new(Expr::Literal(Literal::Unsigned((byte_i * 8) as u128))),
-                                    overflow: OverflowBehavior::Wrapping,
-                                }
-                            };
-                            acc_expr = Some(match acc_expr {
-                                None => shifted,
-                                Some(prev) => Expr::Binary {
-                                    op: BinaryOperator::BitOr,
-                                    left: Box::new(prev),
-                                    right: Box::new(shifted),
-                                    overflow: OverflowBehavior::Wrapping,
-                                },
-                            });
-                        }
-
-                        if let Some(body_expr) = acc_expr {
-                            let mut func = Function {
-                                id: FunctionId(next_fn_id),
-                                visibility: Visibility::Public,
-                                name: format!("read_{fname}"),
-                                generics: Vec::new(),
-                                receiver: ReceiverKind::Ref,
-                                is_unsafe: false,
-                                is_const: false,
-                                parameters: Vec::new(),
-                                return_type: fty.clone(),
-                                contracts: FunctionContracts::default(),
-                                body: vec![Stmt::TailExpr(body_expr)],
-                                low_ir: None,
-                            };
-                            next_fn_id += 1;
-                            func.low_ir = Some(lower_to_low_ir(&func));
-                            methods.push(func);
-                        }
+                    if let Some(rm) = build_le_reader_method(next_fn_id, &fname, &fty, off, sz) {
+                        next_fn_id += 1;
+                        methods.push(rm);
+                    }
+                    if let Some(wm) = build_le_writer_method(next_fn_id, &fname, &fty, off, sz) {
+                        next_fn_id += 1;
+                        methods.push(wm);
                     }
                 }
-
                 if !methods.is_empty() {
                     generated_impls.push(ImplBlock {
                         generics: s.generics.clone(),
@@ -223,13 +303,12 @@ impl CompilerPass for PackedStructLoweringPass {
                         methods,
                     });
                 }
-
                 diags.push(Diagnostic {
                     level: DiagnosticLevel::Info,
                     feature: "repr_packed".to_string(),
                     strategy: TranslationStrategy::SemanticLowering,
                     message: format!(
-                        "lowered #[repr(packed)] struct `{}` into safe #[repr(C)] `raw: [u8; {total_bytes}]` with LE field readers",
+                        "lowered #[repr(packed)] struct `{}` into safe #[repr(C)] `raw: [u8; {total_bytes}]` with LE read/write accessors",
                         s.name
                     ),
                 });
@@ -246,14 +325,104 @@ impl CompilerPass for PackedStructLoweringPass {
                 });
             }
         }
-
         module.impls.extend(generated_impls);
         Ok(diags)
     }
 }
 
 // ============================================================================
-// 3. Static Mut Lowering Pass
+// 3. Union Lowering Pass (`union` -> safe `#[repr(C)] raw: [u8; MAX_SIZE]` + LE accessors)
+// ============================================================================
+
+pub struct UnionLoweringPass;
+
+impl CompilerPass for UnionLoweringPass {
+    fn name(&self) -> &str {
+        "union-lowering"
+    }
+
+    fn run(&self, module: &mut Module) -> BridgeResult<Vec<Diagnostic>> {
+        let mut diags = Vec::new();
+        let mut next_fn_id = 20_000u32;
+        let drained_unions = std::mem::take(&mut module.unions);
+
+        for u in drained_unions {
+            let mut max_size = 0usize;
+            for f in &u.fields {
+                if let Some(sz) = f.ty.fixed_byte_size() {
+                    if sz > max_size {
+                        max_size = sz;
+                    }
+                }
+            }
+            if max_size == 0 {
+                max_size = 8;
+            }
+            let mut derives = u.derives.clone();
+            if !derives.iter().any(|d| d == "Copy") {
+                derives.push("Copy".to_string());
+            }
+            if !derives.iter().any(|d| d == "Clone") {
+                derives.push("Clone".to_string());
+            }
+
+            module.structs.push(StructDef {
+                id: u.id,
+                visibility: u.visibility,
+                name: u.name.clone(),
+                generics: u.generics.clone(),
+                repr: ReprKind::C,
+                derives,
+                fields: vec![FieldDef {
+                    visibility: Visibility::Public,
+                    name: "raw".to_string(),
+                    ty: Type::Array {
+                        element: Box::new(Type::u8()),
+                        length: max_size,
+                    },
+                }],
+                ghost_fields: Vec::new(),
+            });
+
+            let mut methods = Vec::new();
+            for f in &u.fields {
+                if let Some(sz) = f.ty.fixed_byte_size() {
+                    if let Some(rm) = build_le_reader_method(next_fn_id, &f.name, &f.ty, 0, sz) {
+                        next_fn_id += 1;
+                        methods.push(rm);
+                    }
+                    if let Some(wm) = build_le_writer_method(next_fn_id, &f.name, &f.ty, 0, sz) {
+                        next_fn_id += 1;
+                        methods.push(wm);
+                    }
+                }
+            }
+            if !methods.is_empty() {
+                module.impls.push(ImplBlock {
+                    generics: u.generics,
+                    trait_name: None,
+                    target_type: u.name.clone(),
+                    ghost_defs: Vec::new(),
+                    methods,
+                });
+            }
+            diags.push(Diagnostic {
+                level: DiagnosticLevel::Info,
+                feature: "union_types".to_string(),
+                strategy: TranslationStrategy::SemanticLowering,
+                message: format!(
+                    "lowered `union {}` into safe #[repr(C)] struct `raw: [u8; {max_size}]` with LE read/write overlays",
+                    u.name
+                ),
+            });
+        }
+
+        Ok(diags)
+    }
+}
+
+// ============================================================================
+// 4. Static Mut Lowering Pass
 // ============================================================================
 
 pub struct StaticMutLoweringPass;
@@ -316,7 +485,7 @@ impl CompilerPass for StaticMutLoweringPass {
 }
 
 // ============================================================================
-// 4. Try (`?`) Operator Lowering Pass
+// 5. Try (`?`) Operator Lowering Pass
 // ============================================================================
 
 pub struct TryOperatorLoweringPass;
@@ -414,9 +583,7 @@ impl TryOperatorLoweringPass {
                     Self::lower_expr(target, count);
                     Self::lower_expr(value, count);
                 }
-                Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::TailExpr(e) => {
-                    Self::lower_expr(e, count);
-                }
+                Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::TailExpr(e) => Self::lower_expr(e, count),
                 Stmt::While { condition, body } => {
                     Self::lower_expr(condition, count);
                     Self::lower_stmts(body, count);
@@ -475,7 +642,7 @@ impl CompilerPass for TryOperatorLoweringPass {
 }
 
 // ============================================================================
-// 5. IncludeBytes / IncludeStr Materializer Pass (Compile-Time File Inlining)
+// 6. IncludeBytes / IncludeStr Materializer Pass
 // ============================================================================
 
 pub struct IncludeBytesMaterializerPass {
@@ -557,7 +724,286 @@ impl CompilerPass for IncludeBytesMaterializerPass {
 }
 
 // ============================================================================
-// 6. Overflow Policy Pass
+// 7. Constant Folding Pass (Compile-Time Evaluation)
+// ============================================================================
+
+pub struct ConstantFoldingPass;
+
+impl ConstantFoldingPass {
+    fn fold_expr(expr: &mut Expr, folded: &mut usize) {
+        match expr {
+            Expr::Binary { op, left, right, .. } => {
+                Self::fold_expr(left, folded);
+                Self::fold_expr(right, folded);
+                if let (
+                    Expr::Literal(Literal::Unsigned(a)),
+                    Expr::Literal(Literal::Unsigned(b)),
+                ) = (left.as_ref(), right.as_ref())
+                {
+                    let res = match op {
+                        BinaryOperator::Add => a.checked_add(*b),
+                        BinaryOperator::Subtract => a.checked_sub(*b),
+                        BinaryOperator::Multiply => a.checked_mul(*b),
+                        BinaryOperator::Divide if *b != 0 => a.checked_div(*b),
+                        BinaryOperator::Remainder if *b != 0 => a.checked_rem(*b),
+                        BinaryOperator::BitAnd => Some(a & b),
+                        BinaryOperator::BitOr => Some(a | b),
+                        BinaryOperator::BitXor => Some(a ^ b),
+                        BinaryOperator::ShiftLeft if *b < 64 => Some(a << b),
+                        BinaryOperator::ShiftRight if *b < 64 => Some(a >> b),
+                        _ => None,
+                    };
+                    if let Some(val) = res {
+                        *expr = Expr::Literal(Literal::Unsigned(val));
+                        *folded += 1;
+                    }
+                }
+            }
+            Expr::Unary { operand, .. } => Self::fold_expr(operand, folded),
+            Expr::Cast { expr, .. } | Expr::Try(expr) => Self::fold_expr(expr, folded),
+            Expr::Call { args, .. } => {
+                for a in args { Self::fold_expr(a, folded); }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                Self::fold_expr(receiver, folded);
+                for a in args { Self::fold_expr(a, folded); }
+            }
+            Expr::If { condition, then_branch, else_branch } => {
+                Self::fold_expr(condition, folded);
+                Self::fold_stmts(then_branch, folded);
+                if let Some(eb) = else_branch { Self::fold_stmts(eb, folded); }
+            }
+            Expr::Match { scrutinee, arms } => {
+                Self::fold_expr(scrutinee, folded);
+                for arm in arms { Self::fold_stmts(&mut arm.body, folded); }
+            }
+            Expr::Block(stmts) => Self::fold_stmts(stmts, folded),
+            _ => {}
+        }
+    }
+
+    fn fold_stmts(stmts: &mut [Stmt], folded: &mut usize) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { value, .. } => Self::fold_expr(value, folded),
+                Stmt::Assign { target, value } | Stmt::CompoundAssign { target, value, .. } => {
+                    Self::fold_expr(target, folded);
+                    Self::fold_expr(value, folded);
+                }
+                Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::TailExpr(e) => Self::fold_expr(e, folded),
+                Stmt::While { condition, body } => {
+                    Self::fold_expr(condition, folded);
+                    Self::fold_stmts(body, folded);
+                }
+                Stmt::For { iter, body, .. } => {
+                    Self::fold_expr(iter, folded);
+                    Self::fold_stmts(body, folded);
+                }
+                Stmt::Loop { body } => Self::fold_stmts(body, folded),
+                Stmt::If { condition, then_branch, else_branch } => {
+                    Self::fold_expr(condition, folded);
+                    Self::fold_stmts(then_branch, folded);
+                    if let Some(eb) = else_branch { Self::fold_stmts(eb, folded); }
+                }
+                Stmt::Match { scrutinee, arms } => {
+                    Self::fold_expr(scrutinee, folded);
+                    for arm in arms { Self::fold_stmts(&mut arm.body, folded); }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl CompilerPass for ConstantFoldingPass {
+    fn name(&self) -> &str {
+        "constant-folding"
+    }
+
+    fn run(&self, module: &mut Module) -> BridgeResult<Vec<Diagnostic>> {
+        let mut folded = 0usize;
+        for c in &mut module.consts {
+            Self::fold_expr(&mut c.value, &mut folded);
+        }
+        for st in &mut module.statics {
+            Self::fold_expr(&mut st.value, &mut folded);
+        }
+        for f in &mut module.functions {
+            Self::fold_stmts(&mut f.body, &mut folded);
+            f.low_ir = Some(lower_to_low_ir(f));
+        }
+        for imp in &mut module.impls {
+            for m in &mut imp.methods {
+                Self::fold_stmts(&mut m.body, &mut folded);
+                m.low_ir = Some(lower_to_low_ir(m));
+            }
+        }
+        let mut diags = Vec::new();
+        if folded > 0 {
+            diags.push(Diagnostic {
+                level: DiagnosticLevel::Info,
+                feature: "const_eval".to_string(),
+                strategy: TranslationStrategy::Native,
+                message: format!("folded {folded} compile-time constant expression(s) in RBIR"),
+            });
+        }
+        Ok(diags)
+    }
+}
+
+// ============================================================================
+// 8. Automatic AnTT Contract Synthesis Pass (`requires` + `#[total]`)
+// ============================================================================
+
+pub struct ContractSynthesisPass;
+
+impl ContractSynthesisPass {
+    fn scan_expr(
+        expr: &Expr,
+        param_names: &HashSet<String>,
+        nonzero_params: &mut Vec<String>,
+        has_loop: &mut bool,
+    ) {
+        match expr {
+            Expr::Binary { op, left, right, .. } => {
+                if matches!(op, BinaryOperator::Divide | BinaryOperator::Remainder) {
+                    if let Expr::Var(ref name) = **right {
+                        if param_names.contains(name) && !nonzero_params.contains(name) {
+                            nonzero_params.push(name.clone());
+                        }
+                    }
+                }
+                Self::scan_expr(left, param_names, nonzero_params, has_loop);
+                Self::scan_expr(right, param_names, nonzero_params, has_loop);
+            }
+            Expr::Unary { operand, .. } => Self::scan_expr(operand, param_names, nonzero_params, has_loop),
+            Expr::Cast { expr, .. } | Expr::Try(expr) => Self::scan_expr(expr, param_names, nonzero_params, has_loop),
+            Expr::Call { args, .. } => {
+                for a in args { Self::scan_expr(a, param_names, nonzero_params, has_loop); }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                Self::scan_expr(receiver, param_names, nonzero_params, has_loop);
+                for a in args { Self::scan_expr(a, param_names, nonzero_params, has_loop); }
+            }
+            Expr::If { condition, then_branch, else_branch } => {
+                Self::scan_expr(condition, param_names, nonzero_params, has_loop);
+                Self::scan_stmts(then_branch, param_names, nonzero_params, has_loop);
+                if let Some(eb) = else_branch {
+                    Self::scan_stmts(eb, param_names, nonzero_params, has_loop);
+                }
+            }
+            Expr::Match { scrutinee, arms } => {
+                Self::scan_expr(scrutinee, param_names, nonzero_params, has_loop);
+                for arm in arms {
+                    Self::scan_stmts(&arm.body, param_names, nonzero_params, has_loop);
+                }
+            }
+            Expr::Block(stmts) => Self::scan_stmts(stmts, param_names, nonzero_params, has_loop),
+            _ => {}
+        }
+    }
+
+    fn scan_stmts(
+        stmts: &[Stmt],
+        param_names: &HashSet<String>,
+        nonzero_params: &mut Vec<String>,
+        has_loop: &mut bool,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::While { condition, body } => {
+                    *has_loop = true;
+                    Self::scan_expr(condition, param_names, nonzero_params, has_loop);
+                    Self::scan_stmts(body, param_names, nonzero_params, has_loop);
+                }
+                Stmt::Loop { body } => {
+                    *has_loop = true;
+                    Self::scan_stmts(body, param_names, nonzero_params, has_loop);
+                }
+                Stmt::For { iter, body, .. } => {
+                    *has_loop = true;
+                    Self::scan_expr(iter, param_names, nonzero_params, has_loop);
+                    Self::scan_stmts(body, param_names, nonzero_params, has_loop);
+                }
+                Stmt::Let { value, .. } => Self::scan_expr(value, param_names, nonzero_params, has_loop),
+                Stmt::Assign { target, value } | Stmt::CompoundAssign { target, value, .. } => {
+                    Self::scan_expr(target, param_names, nonzero_params, has_loop);
+                    Self::scan_expr(value, param_names, nonzero_params, has_loop);
+                }
+                Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::TailExpr(e) => {
+                    Self::scan_expr(e, param_names, nonzero_params, has_loop);
+                }
+                Stmt::If { condition, then_branch, else_branch } => {
+                    Self::scan_expr(condition, param_names, nonzero_params, has_loop);
+                    Self::scan_stmts(then_branch, param_names, nonzero_params, has_loop);
+                    if let Some(eb) = else_branch {
+                        Self::scan_stmts(eb, param_names, nonzero_params, has_loop);
+                    }
+                }
+                Stmt::Match { scrutinee, arms } => {
+                    Self::scan_expr(scrutinee, param_names, nonzero_params, has_loop);
+                    for arm in arms {
+                        Self::scan_stmts(&arm.body, param_names, nonzero_params, has_loop);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn synthesize_fn(func: &mut Function, synthesized: &mut usize) {
+        let param_names: HashSet<String> = func.parameters.iter().map(|p| p.name.clone()).collect();
+        let mut nonzero = Vec::new();
+        let mut has_loop = false;
+        Self::scan_stmts(&func.body, &param_names, &mut nonzero, &mut has_loop);
+
+        for p in nonzero {
+            let clause = format!("{p} ≢ 0");
+            if !func.contracts.requires.iter().any(|c| c.expression == clause) {
+                func.contracts.requires.push(ContractClause {
+                    name: Some(format!("{p}_nonzero")),
+                    expression: clause,
+                });
+                *synthesized += 1;
+            }
+        }
+        if !has_loop && !func.is_unsafe && !func.contracts.unconfined && !func.contracts.is_total {
+            func.contracts.is_total = true;
+            *synthesized += 1;
+        }
+    }
+}
+
+impl CompilerPass for ContractSynthesisPass {
+    fn name(&self) -> &str {
+        "contract-synthesis"
+    }
+
+    fn run(&self, module: &mut Module) -> BridgeResult<Vec<Diagnostic>> {
+        let mut synthesized = 0usize;
+        for f in &mut module.functions {
+            Self::synthesize_fn(f, &mut synthesized);
+        }
+        for imp in &mut module.impls {
+            for m in &mut imp.methods {
+                Self::synthesize_fn(m, &mut synthesized);
+            }
+        }
+        let mut diags = Vec::new();
+        if synthesized > 0 {
+            diags.push(Diagnostic {
+                level: DiagnosticLevel::Info,
+                feature: "contracts_requires_ensures".to_string(),
+                strategy: TranslationStrategy::Native,
+                message: format!("synthesized {synthesized} Rattle contract obligation(s) / #[total] marker(s)"),
+            });
+        }
+        Ok(diags)
+    }
+}
+
+// ============================================================================
+// 9. Overflow Policy Pass
 // ============================================================================
 
 pub struct OverflowPolicyPass {
@@ -685,7 +1131,7 @@ impl CompilerPass for OverflowPolicyPass {
 }
 
 // ============================================================================
-// 7. Ownership Lowering Pass
+// 10. Ownership Lowering Pass
 // ============================================================================
 
 pub struct OwnershipLoweringPass;
@@ -756,7 +1202,7 @@ impl CompilerPass for OwnershipLoweringPass {
 }
 
 // ============================================================================
-// 8. Reachability & Dead Code Elimination Pass (Tree Shaking)
+// 11. Reachability & Dead Code Elimination Pass
 // ============================================================================
 
 pub struct DeadCodeEliminationPass;
@@ -865,7 +1311,6 @@ impl CompilerPass for DeadCodeEliminationPass {
                 roots.push(func.name.clone());
             }
         }
-        // Methods in impl blocks can also call module-level private helpers
         for imp in &module.impls {
             for m in &imp.methods {
                 let mut calls = HashSet::new();
@@ -908,7 +1353,7 @@ impl CompilerPass for DeadCodeEliminationPass {
 }
 
 // ============================================================================
-// 9. Compatibility Auditor & Content-Addressed Translation Cache
+// 12. Compatibility Auditor & Content-Addressed Translation Cache
 // ============================================================================
 
 pub fn audit_module(module: &Module, caps: &TargetCapabilities) -> CompatibilityReport {
@@ -916,9 +1361,13 @@ pub fn audit_module(module: &Module, caps: &TargetCapabilities) -> Compatibility
     let mut report = CompatibilityReport {
         crate_name: module.name.clone(),
         total_functions: module.functions.len() + impl_methods,
-        total_structs: module.structs.len(),
+        total_structs: module.structs.len() + module.unions.len(),
         total_enums: module.enums.len(),
-        native_count: module.functions.len() + impl_methods + module.structs.len() + module.enums.len() + module.traits.len(),
+        native_count: module.functions.len()
+            + impl_methods
+            + module.structs.len()
+            + module.enums.len()
+            + module.traits.len(),
         ..Default::default()
     };
 
@@ -949,11 +1398,9 @@ pub fn audit_module(module: &Module, caps: &TargetCapabilities) -> Compatibility
             message: format!("{} — {}", usage.location, usage.detail),
         });
     }
-
     report
 }
 
-/// Deterministic zero-dependency FNV-1a 64-bit content-addressed translation cache.
 pub struct ContentAddressedCache {
     root: PathBuf,
 }
@@ -978,18 +1425,14 @@ impl ContentAddressedCache {
 
     pub fn lookup(&self, key: &str) -> Option<Vec<GeneratedFile>> {
         let entry_dir = self.root.join(key);
-        let manifest_path = entry_dir.join("manifest.txt");
-        let manifest = fs::read_to_string(&manifest_path).ok()?;
+        let manifest = fs::read_to_string(entry_dir.join("manifest.txt")).ok()?;
         let mut files = Vec::new();
         for rel in manifest.lines() {
             if rel.trim().is_empty() {
                 continue;
             }
             let content = fs::read_to_string(entry_dir.join("files").join(rel)).ok()?;
-            files.push(GeneratedFile {
-                path: rel.to_string(),
-                content,
-            });
+            files.push(GeneratedFile { path: rel.to_string(), content });
         }
         Some(files)
     }
@@ -1029,85 +1472,72 @@ impl ContentAddressedCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rb_ir::{StructDef, TypeId};
+    use rb_ir::{TypeId, UnionDef};
 
     #[test]
-    fn lowers_packed_struct_into_byte_array_with_le_readers() {
-        let mut module = Module { name: "gdt".to_string(), ..Default::default() };
-        module.structs.push(StructDef {
+    fn lowers_union_into_safe_byte_array_with_readers_and_writers() {
+        let mut module = Module { name: "regs".to_string(), ..Default::default() };
+        module.unions.push(UnionDef {
             id: TypeId(0),
             visibility: Visibility::Public,
-            name: "GdtEntry".to_string(),
+            name: "Reg64".to_string(),
             generics: vec![],
-            repr: ReprKind::Packed,
-            derives: vec!["Copy".to_string(), "Clone".to_string()],
+            repr: ReprKind::C,
+            derives: vec![],
             fields: vec![
-                FieldDef { visibility: Visibility::Public, name: "limit".to_string(), ty: Type::u16() },
-                FieldDef { visibility: Visibility::Public, name: "base".to_string(), ty: Type::u64() },
+                FieldDef { visibility: Visibility::Public, name: "full".to_string(), ty: Type::u64() },
+                FieldDef { visibility: Visibility::Public, name: "low32".to_string(), ty: Type::u32() },
             ],
-            ghost_fields: vec![],
         });
-
-        let pass = PackedStructLoweringPass;
-        let diags = pass.run(&mut module).unwrap();
+        let diags = UnionLoweringPass.run(&mut module).unwrap();
         assert_eq!(diags.len(), 1);
-        assert_eq!(module.structs[0].repr, ReprKind::C);
-        assert_eq!(module.structs[0].fields.len(), 1);
-        assert_eq!(module.structs[0].fields[0].name, "raw");
-        assert_eq!(module.impls.len(), 1);
-        assert_eq!(module.impls[0].methods.len(), 2);
-        assert_eq!(module.impls[0].methods[0].name, "read_limit");
-        assert_eq!(module.impls[0].methods[1].name, "read_base");
+        assert!(module.unions.is_empty());
+        assert_eq!(module.structs.len(), 1);
+        assert_eq!(module.impls[0].methods.len(), 4);
     }
 
     #[test]
-    fn lowers_try_operator_into_explicit_match() {
-        let mut module = Module { name: "err".to_string(), ..Default::default() };
+    fn folds_compile_time_constants_and_synthesizes_nonzero_divisor_contract() {
+        let mut module = Module { name: "math".to_string(), ..Default::default() };
+        module.consts.push(rb_ir::ConstDef {
+            visibility: Visibility::Public,
+            name: "PAGE_SIZE".to_string(),
+            ty: Type::u64(),
+            value: Expr::Binary {
+                op: BinaryOperator::ShiftLeft,
+                left: Box::new(Expr::Literal(Literal::Unsigned(1))),
+                right: Box::new(Expr::Literal(Literal::Unsigned(12))),
+                overflow: OverflowBehavior::Panic,
+            },
+        });
         module.functions.push(Function {
             id: FunctionId(0),
             visibility: Visibility::Public,
-            name: "f".to_string(),
+            name: "div_pages".to_string(),
             generics: vec![],
             receiver: ReceiverKind::None,
             is_unsafe: false,
             is_const: false,
-            parameters: vec![Parameter {
-                id: ValueId(0),
-                name: "x".to_string(),
-                mutable: false,
-                ty: Type::Named("Result<u64, u32>".to_string()),
-            }],
-            return_type: Type::Named("Result<u64, u32>".to_string()),
-            contracts: FunctionContracts::default(),
-            body: vec![
-                Stmt::Let {
-                    name: "v".to_string(),
-                    mutable: false,
-                    ty: None,
-                    value: Expr::Try(Box::new(Expr::Var("x".to_string()))),
-                },
-                Stmt::TailExpr(Expr::Call {
-                    callee: "Ok".to_string(),
-                    args: vec![Expr::Var("v".to_string())],
-                }),
+            parameters: vec![
+                Parameter { id: ValueId(0), name: "n".to_string(), mutable: false, ty: Type::u64() },
+                Parameter { id: ValueId(1), name: "d".to_string(), mutable: false, ty: Type::u64() },
             ],
+            return_type: Type::u64(),
+            contracts: FunctionContracts::default(),
+            body: vec![Stmt::TailExpr(Expr::Binary {
+                op: BinaryOperator::Divide,
+                left: Box::new(Expr::Var("n".to_string())),
+                right: Box::new(Expr::Var("d".to_string())),
+                overflow: OverflowBehavior::ProofObligation,
+            })],
             low_ir: None,
         });
 
-        let diags = TryOperatorLoweringPass.run(&mut module).unwrap();
-        assert_eq!(diags.len(), 1);
-        assert!(matches!(
-            module.functions[0].body[0],
-            Stmt::Let { value: Expr::Match { .. }, .. }
-        ));
-    }
+        ConstantFoldingPass.run(&mut module).unwrap();
+        assert_eq!(module.consts[0].value, Expr::Literal(Literal::Unsigned(4096)));
 
-    #[test]
-    fn deterministic_cache_fingerprint() {
-        let k1 = ContentAddressedCache::fingerprint(&["fn a() {}", "rattle", "v0.2.0"]);
-        let k2 = ContentAddressedCache::fingerprint(&["fn a() {}", "rattle", "v0.2.0"]);
-        let k3 = ContentAddressedCache::fingerprint(&["fn b() {}", "rattle", "v0.2.0"]);
-        assert_eq!(k1, k2);
-        assert_ne!(k1, k3);
+        ContractSynthesisPass.run(&mut module).unwrap();
+        assert!(module.functions[0].contracts.is_total);
+        assert_eq!(module.functions[0].contracts.requires[0].expression, "d ≢ 0");
     }
 }

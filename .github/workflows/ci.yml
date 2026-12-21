@@ -13,19 +13,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Interactive Lab 12-test deterministic verification suite (Node.js)
+      - name: Run Interactive Lab 18-test deterministic + differential verification suite (Node.js)
         run: node lab/test_suite.js
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run full workspace unit & E2E tests
+      - name: Run full workspace unit & E2E tests (11 crates)
         run: cargo test --workspace --verbose
 
-      - name: Smoke-test rbridge audit & inspect
+      - name: Smoke-test rbridge Differential Execution Verification (`rbridge verify`)
         run: |
-          cargo run --bin rbridge -- audit examples/kernel-allocator/src/lib.rs --caps targets/rattle/capabilities.toml
-          cargo run --bin rbridge -- inspect examples/kernel-allocator/src/lib.rs
+          cargo run --bin rbridge -- verify examples/kernel-allocator/src/lib.rs
+          cargo run --bin rbridge -- verify examples/capability-kernel/src/lib.rs
+
+      - name: Smoke-test rbridge audit, inspect & contract synthesis
+        run: |
+          cargo run --bin rbridge -- audit examples/capability-kernel/src/lib.rs --caps targets/rattle/capabilities.toml
+          cargo run --bin rbridge -- convert examples/capability-kernel/src/lib.rs --to rattle --dialect plain --synth-contracts --fold-consts --out /tmp/out-cap-rattle
+          test -f /tmp/out-cap-rattle/proofs/Invariants.antt
 
       - name: Smoke-test Direction A (Multi-file Rust Cargo project -> Native Rattle + Bazel)
         run: |

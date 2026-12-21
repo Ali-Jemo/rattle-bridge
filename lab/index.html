@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RattleBridge Lab — Interactive Rust ↔ Anthropic Rattle Compiler</title>
+  <title>RattleBridge Lab v0.3.0 — Interactive Rust ↔ Anthropic Rattle Compiler & Differential Verifier</title>
   <style>
     :root {
       --bg: #0b0f14;
@@ -33,20 +33,13 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
       padding: 10px 16px;
       background: var(--surface);
       border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
     }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 700;
-      font-size: 15px;
-      letter-spacing: -0.01em;
-    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
     .badge {
       font-family: var(--mono);
       font-size: 11px;
@@ -56,12 +49,7 @@
       color: #93c5fd;
       border: 1px solid rgba(59, 130, 246, 0.35);
     }
-    .controls {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
+    .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     select, button {
       background: var(--surface-2);
       color: var(--text);
@@ -69,16 +57,10 @@
       border-radius: 6px;
       padding: 6px 10px;
       font-size: 12.5px;
-      font-family: var(--sans);
       cursor: pointer;
     }
     select:hover, button:hover { border-color: var(--accent); }
-    button.primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
-      font-weight: 600;
-    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
     button.success {
       background: rgba(16, 185, 129, 0.15);
       border-color: rgba(16, 185, 129, 0.45);
@@ -88,7 +70,7 @@
     .passbar {
       display: flex;
       align-items: center;
-      gap: 14px;
+      gap: 12px;
       padding: 7px 16px;
       background: #0e141c;
       border-bottom: 1px solid var(--border);
@@ -96,14 +78,7 @@
       color: var(--muted);
       flex-wrap: wrap;
     }
-    .passbar label {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      cursor: pointer;
-      color: var(--text);
-      user-select: none;
-    }
+    .passbar label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: var(--text); user-select: none; }
     .passbar input[type="checkbox"] { accent-color: var(--accent); }
     .status-pill {
       margin-left: auto;
@@ -117,21 +92,9 @@
     .status-warn { background: rgba(245, 158, 11, 0.15); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }
     .status-err { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
 
-    main {
-      flex: 1;
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      min-height: 0;
-    }
-    @media (max-width: 900px) {
-      main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
-    }
-    .pane {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      border-right: 1px solid var(--border);
-    }
+    main { flex: 1; display: grid; grid-template-columns: 1fr 1fr; min-height: 0; }
+    @media (max-width: 900px) { main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; } }
+    .pane { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); }
     .pane:last-child { border-right: none; }
     .pane-header {
       display: flex;
@@ -144,25 +107,9 @@
       color: var(--muted);
       gap: 8px;
     }
-    .tabs {
-      display: flex;
-      gap: 4px;
-      flex-wrap: wrap;
-    }
-    .tab {
-      background: transparent;
-      border: 1px solid transparent;
-      color: var(--muted);
-      padding: 4px 9px;
-      border-radius: 5px;
-      font-size: 12px;
-    }
-    .tab.active {
-      background: var(--surface-2);
-      border-color: var(--border);
-      color: var(--text);
-      font-weight: 600;
-    }
+    .tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+    .tab { background: transparent; border: 1px solid transparent; color: var(--muted); padding: 4px 9px; border-radius: 5px; font-size: 12px; }
+    .tab.active { background: var(--surface-2); border-color: var(--border); color: var(--text); font-weight: 600; }
     textarea#editor {
       flex: 1;
       width: 100%;
@@ -186,12 +133,7 @@
       font-size: 12.5px;
       line-height: 1.55;
     }
-    .file-tabs {
-      display: flex;
-      gap: 6px;
-      margin-bottom: 10px;
-      flex-wrap: wrap;
-    }
+    .file-tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
     .file-tab {
       font-family: var(--mono);
       font-size: 11.5px;
@@ -201,63 +143,36 @@
       border: 1px solid var(--border);
       color: var(--muted);
     }
-    .file-tab.active {
-      background: rgba(59, 130, 246, 0.18);
-      border-color: var(--accent);
-      color: #bfdbfe;
-    }
-    pre.code {
-      white-space: pre-wrap;
-      word-break: break-word;
-      color: #dbeafe;
-    }
-    .diag-item {
-      padding: 8px 10px;
-      margin-bottom: 8px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-    }
+    .file-tab.active { background: rgba(59, 130, 246, 0.18); border-color: var(--accent); color: #bfdbfe; }
+    pre.code { white-space: pre-wrap; word-break: break-word; color: #dbeafe; }
+    .diag-item { padding: 8px 10px; margin-bottom: 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); }
     .diag-Info { border-left: 3px solid var(--accent); }
     .diag-Warning { border-left: 3px solid var(--warn); }
     .diag-Error { border-left: 3px solid var(--err); }
-    .test-row {
-      display: flex;
-      align-items: baseline;
-      gap: 8px;
-      padding: 6px 8px;
-      border-bottom: 1px solid #161f2b;
-    }
+    .test-row { display: flex; align-items: baseline; gap: 8px; padding: 6px 8px; border-bottom: 1px solid #161f2b; }
     .pass-tag { color: var(--accent-2); font-weight: 700; }
     .fail-tag { color: var(--err); font-weight: 700; }
-    .metrics-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-      gap: 8px;
-      margin-bottom: 12px;
-    }
-    .metric-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 8px 10px;
-    }
+    .metrics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 12px; }
+    .metric-card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
     .metric-card .k { font-size: 11px; color: var(--muted); font-family: var(--sans); }
     .metric-card .v { font-size: 18px; font-weight: 700; margin-top: 2px; }
+    table.diff-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.diff-tbl th, table.diff-tbl td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #1b2432; }
+    table.diff-tbl th { color: var(--muted); font-family: var(--sans); font-size: 11px; text-transform: uppercase; }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
       <span>RattleBridge Lab</span>
-      <span class="badge">rbridge v0.2.0 · RBIR</span>
+      <span class="badge">rbridge v0.3.0 · RBIR + Verifier</span>
     </div>
     <div class="controls">
       <select id="presetSelect" title="Load example preset">
-        <option value="gdt">Preset 1: Kernel GDT (#[repr(packed)] + static mut + enum)</option>
-        <option value="bitmap">Preset 2: Kernel Bitmap Allocator (trait + impl + for + ?)</option>
-        <option value="rattleRing">Preset 3: Verified Rattle (.rt) -> Pure #![no_std] Rust</option>
-        <option value="dceDemo">Preset 4: Reachability Tree-Shaking (DCE)</option>
+        <option value="capKernel">Preset 1: Capability Kernel (union + packed IDT + const fold + Differential Verify)</option>
+        <option value="gdt">Preset 2: Kernel GDT (#[repr(packed)] + static mut + enum)</option>
+        <option value="bitmap">Preset 3: Kernel Bitmap Allocator (trait + impl + for + ?)</option>
+        <option value="rattleRing">Preset 4: Verified Rattle (.rt) -> Pure #![no_std] Rust</option>
         <option value="asmGuard">Preset 5: Unsupported asm! Safety Guard</option>
       </select>
       <select id="directionSelect" title="Compilation direction">
@@ -265,18 +180,22 @@
         <option value="rust-to-rattle-dialect">Rust ──▶ Rattle (#![dialect(Rust)])</option>
         <option value="rattle-to-rust">Rattle (.rt) ──▶ Pure #![no_std] Rust (Ring-0)</option>
       </select>
-      <button id="runTestsBtn" class="success">Run Lab Tests</button>
+      <button id="verifyBtn" class="success">Differential Verify</button>
+      <button id="runTestsBtn" class="success">Run 15 Browser Tests</button>
       <button id="compileBtn" class="primary">Compile</button>
     </div>
   </header>
 
   <div class="passbar">
-    <span>Lowering Passes:</span>
-    <label><input type="checkbox" id="passPacked" checked /> PackedStruct</label>
+    <span>Passes:</span>
+    <label><input type="checkbox" id="passPacked" checked /> PackedStruct (R/W)</label>
+    <label><input type="checkbox" id="passUnion" checked /> Union (R/W)</label>
     <label><input type="checkbox" id="passStaticMut" checked /> StaticMut</label>
-    <label><input type="checkbox" id="passTry" checked /> TryOperator (?)</label>
-    <label><input type="checkbox" id="passNorm" checked /> TypeNormalization</label>
-    <label><input type="checkbox" id="passDce" /> DeadCodeElimination</label>
+    <label><input type="checkbox" id="passTry" checked /> Try (?)</label>
+    <label><input type="checkbox" id="passFold" checked /> ConstFold</label>
+    <label><input type="checkbox" id="passSynth" checked /> SynthContracts</label>
+    <label><input type="checkbox" id="passNorm" checked /> TypeNorm</label>
+    <label><input type="checkbox" id="passDce" /> DCE</label>
     <span id="statusPill" class="status-pill status-ok">READY</span>
   </div>
 
@@ -293,6 +212,7 @@
       <div class="pane-header">
         <div class="tabs">
           <button class="tab active" data-tab="output">Generated Files</button>
+          <button class="tab" data-tab="diff">Differential Verify</button>
           <button class="tab" data-tab="ir">RBIR-L (CFG/SSA)</button>
           <button class="tab" data-tab="audit">Audit &amp; Passes</button>
           <button class="tab" data-tab="tokens">Tokens</button>
@@ -307,6 +227,48 @@
   <script src="./test_suite.js"></script>
   <script>
     const PRESETS = {
+      capKernel: {
+        direction: "rust-to-rattle-plain",
+        code: `#![no_std]
+
+pub const PAGE_SIZE: u64 = 1 << 12;
+pub const CAP_READ: u64 = 1 << 0;
+pub const CAP_WRITE: u64 = 1 << 1;
+
+pub union CapWord {
+    pub full: u64,
+    pub rights_lo: u32,
+}
+
+#[repr(packed)]
+#[derive(Copy, Clone)]
+pub struct IdtGate {
+    pub offset_low: u16,
+    pub selector: u16,
+    pub flags: u16,
+    pub offset_mid: u16,
+}
+
+pub fn cap_has_rights(token_rights: u64, required: u64) -> bool {
+    (token_rights & required) == required
+}
+
+pub fn pages_for_region(bytes: u64, unit: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    ((bytes - 1) / unit) + 1
+}
+
+pub fn count_rights(mut mask: u64) -> u64 {
+    let mut n: u64 = 0;
+    while mask != 0 {
+        n += mask & 1;
+        mask >>= 1;
+    }
+    n
+}`,
+      },
       gdt: {
         direction: "rust-to-rattle-plain",
         code: `#![no_std]
@@ -352,16 +314,12 @@ impl Bitmap64 {
     pub fn is_used(&self, index: u64) -> bool {
         ((self.bits >> index) & 1) != 0
     }
-
     pub fn mark_used(&mut self, index: u64) {
         self.bits |= 1 << index;
     }
-
     pub fn allocate_checked(&mut self, hint: Result<u64, u32>) -> Result<u64, u32> {
         let idx = hint?;
-        if self.is_used(idx) {
-            return Err(2);
-        }
+        if self.is_used(idx) { return Err(2); }
         self.mark_used(idx);
         Ok(idx)
     }
@@ -371,19 +329,13 @@ impl FrameAllocator for Bitmap64 {
     fn free_frames(&self) -> u64 {
         let mut free: u64 = 0;
         for i in 0..64 {
-            if !self.is_used(i) {
-                free += 1;
-            }
+            if !self.is_used(i) { free += 1; }
         }
         free
     }
-
     fn alloc_frame(&mut self) -> Result<u64, u32> {
         for i in 0..64 {
-            if !self.is_used(i) {
-                self.mark_used(i);
-                return Ok(i);
-            }
+            if !self.is_used(i) { self.mark_used(i); return Ok(i); }
         }
         Err(1)
     }
@@ -391,9 +343,7 @@ impl FrameAllocator for Bitmap64 {
       },
       rattleRing: {
         direction: "rattle-to-rust",
-        code: `// Verified Anthropic Rattle (.rt) -> Erased to Pure #![no_std] Rust (Ring-0)
-
-#[derive(Drop)]
+        code: `#[derive(Drop)]
 pub struct BoundedRing {
     pub head: usize,
     pub tail: usize,
@@ -406,44 +356,27 @@ impl Model for BoundedRing {
     ghost BoundedRing = { λ h t c. h };
 }
 
-impl BoundedRing {
-    #[total]
-    pub fn next_head(&self) -> usize
-        requires { self.now.head < self.now.capacity }
-        ensures { result < self.now.capacity }
-    {
-        prove! { self.capacity > 0 };
-        let candidate = self.head + 1;
-        if candidate == self.capacity {
-            0
-        } else {
-            candidate
-        }
+#[total]
+pub fn saturating_sub_u64(a: u64, b: u64) -> u64
+    ensures { result <= a }
+{
+    if a < b { 0 } else { a - b }
+}
+
+#[total]
+pub fn classify_status(code: u32) -> u32
+    ensures { result <= 2 }
+{
+    match code {
+        0 => 0,
+        1 | 2 => 1,
+        _ => 2,
     }
-}`,
-      },
-      dceDemo: {
-        direction: "rust-to-rattle-plain",
-        code: `#![no_std]
-
-pub fn align_up(addr: u64, align: u64) -> u64 {
-    let mask = make_mask(align);
-    (addr + mask) & (!mask)
-}
-
-fn make_mask(align: u64) -> u64 {
-    align - 1
-}
-
-fn dead_debug_helper(x: u64) -> u64 {
-    x * 4096
 }`,
       },
       asmGuard: {
         direction: "rust-to-rattle-plain",
         code: `#![no_std]
-
-// Demonstrates deterministic refusal of unsupported Rust \`asm!\`
 pub unsafe fn halt_cpu() {
     asm!("hlt");
 }`,
@@ -461,41 +394,51 @@ pub unsafe fn halt_cpu() {
     let activeTab = "output";
     let activeFileIndex = 0;
     let lastResult = null;
+    let lastDiff = null;
     let lastTestRun = null;
 
     function esc(s) {
       return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     }
 
+    function currentOpts() {
+      return {
+        direction: directionSelect.value,
+        moduleName: presetSelect.value,
+        lowerPacked: document.getElementById("passPacked").checked,
+        lowerUnions: document.getElementById("passUnion").checked,
+        lowerStaticMut: document.getElementById("passStaticMut").checked,
+        lowerTry: document.getElementById("passTry").checked,
+        foldConsts: document.getElementById("passFold").checked,
+        synthContracts: document.getElementById("passSynth").checked,
+        normalizeTypes: document.getElementById("passNorm").checked,
+        enableDce: document.getElementById("passDce").checked,
+      };
+    }
+
     function runCompile() {
-      const dir = directionSelect.value;
+      const opts = currentOpts();
       inputLabel.textContent =
-        dir === "rattle-to-rust" ? "Input Source (Anthropic Rattle .rt)" : "Input Source (Rust #![no_std])";
+        opts.direction === "rattle-to-rust" ? "Input Source (Anthropic Rattle .rt)" : "Input Source (Rust #![no_std])";
       const t0 = performance.now();
       try {
-        lastResult = window.RattleBridgeEngine.compile(editor.value, {
-          direction: dir,
-          moduleName: presetSelect.value,
-          lowerPacked: document.getElementById("passPacked").checked,
-          lowerStaticMut: document.getElementById("passStaticMut").checked,
-          lowerTry: document.getElementById("passTry").checked,
-          normalizeTypes: document.getElementById("passNorm").checked,
-          enableDce: document.getElementById("passDce").checked,
-        });
+        lastResult = window.RattleBridgeEngine.compile(editor.value, opts);
+        lastDiff = lastResult.ok ? window.RattleBridgeEngine.differentialVerify(editor.value, opts) : null;
         const dt = (performance.now() - t0).toFixed(2);
         timingLabel.textContent = `${dt} ms · ${lastResult.tokens.length} tokens`;
         if (!lastResult.ok) {
           statusPill.className = "status-pill status-err";
           statusPill.textContent = `BLOCKED · ${lastResult.audit.status}`;
-        } else if (lastResult.diagnostics.some((d) => d.level === "Warning")) {
-          statusPill.className = "status-pill status-warn";
-          statusPill.textContent = `OK (${lastResult.diagnostics.length} pass notes)`;
+        } else if (lastDiff && lastDiff.totalVectors > 0 && lastDiff.mismatches === 0) {
+          statusPill.className = "status-pill status-ok";
+          statusPill.textContent = `VERIFIED (${lastDiff.totalVectors} vectors · 0 mismatches)`;
         } else {
           statusPill.className = "status-pill status-ok";
           statusPill.textContent = `OK · ${lastResult.files.length} files`;
         }
       } catch (err) {
         lastResult = { ok: false, error: err.message, tokens: [], diagnostics: [], files: [], lowIRText: "", audit: null };
+        lastDiff = null;
         statusPill.className = "status-pill status-err";
         statusPill.textContent = "PARSE ERROR";
       }
@@ -512,12 +455,31 @@ pub unsafe fn halt_cpu() {
           <div class="metric-card"><div class="k">Failed</div><div class="v" style="color:${lastTestRun.failed ? "#ef4444" : "#8b9bb0"}">${lastTestRun.failed}</div></div>
         </div>`;
         const rows = lastTestRun.results
-          .map(
-            (r) =>
-              `<div class="test-row"><span class="${r.ok ? "pass-tag" : "fail-tag"}">${r.ok ? "[PASS]" : "[FAIL]"}</span><span>${esc(r.name)} <span style="color:#64748b">(${r.ms}ms)</span>${r.error ? `<br/><span style="color:#fca5a5">${esc(r.error)}</span>` : ""}</span></div>`
-          )
+          .map((r) => `<div class="test-row"><span class="${r.ok ? "pass-tag" : "fail-tag"}">${r.ok ? "[PASS]" : "[FAIL]"}</span><span>${esc(r.name)} <span style="color:#64748b">(${r.ms}ms)</span>${r.error ? `<br/><span style="color:#fca5a5">${esc(r.error)}</span>` : ""}</span></div>`)
           .join("");
         outputWrap.innerHTML = hdr + rows;
+        return;
+      }
+
+      if (activeTab === "diff") {
+        if (!lastDiff) {
+          outputWrap.innerHTML = `<div class="diag-item diag-Warning">Fix compilation errors first to run Differential Execution Verification.</div>`;
+          return;
+        }
+        const cards = `<div class="metrics-grid">
+          <div class="metric-card"><div class="k">Verdict</div><div class="v" style="font-size:14px;color:${lastDiff.mismatches === 0 ? "#10b981" : "#ef4444"}">${lastDiff.mismatches === 0 ? "EQUIVALENT" : "DIVERGENCE"}</div></div>
+          <div class="metric-card"><div class="k">Functions Verified</div><div class="v">${lastDiff.functionsVerified}</div></div>
+          <div class="metric-card"><div class="k">Test Vectors</div><div class="v">${lastDiff.totalVectors}</div></div>
+          <div class="metric-card"><div class="k">Mismatches</div><div class="v" style="color:${lastDiff.mismatches ? "#ef4444" : "#10b981"}">${lastDiff.mismatches}</div></div>
+        </div>`;
+        if (!lastDiff.cases.length) {
+          outputWrap.innerHTML = cards + `<div class="diag-item diag-Info">No pure top-level scalar functions found in this snippet to execute differentially. Try Preset 1 (Capability Kernel) or Preset 4 (Verified Rattle).</div>`;
+          return;
+        }
+        const rows = lastDiff.cases
+          .map((c) => `<tr><td>${esc(c.fn)}</td><td>(${esc(c.inputs.join(", "))})</td><td>${esc(c.sourceOut)}</td><td>${esc(c.targetOut)}</td><td class="${c.matched ? "pass-tag" : "fail-tag"}">${c.matched ? "MATCH" : "DIFF"}</td></tr>`)
+          .join("");
+        outputWrap.innerHTML = cards + `<table class="diff-tbl"><thead><tr><th>Function</th><th>Inputs</th><th>Source IR</th><th>Target IR</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`;
         return;
       }
 
@@ -529,78 +491,59 @@ pub unsafe fn halt_cpu() {
           return;
         }
         const fTabs = lastResult.files
-          .map(
-            (f, idx) =>
-              `<button class="file-tab ${idx === activeFileIndex ? "active" : ""}" data-file-idx="${idx}">${esc(f.path)}</button>`
-          )
+          .map((f, idx) => `<button class="file-tab ${idx === activeFileIndex ? "active" : ""}" data-file-idx="${idx}">${esc(f.path)}</button>`)
           .join("");
         const content = lastResult.files[activeFileIndex] ? lastResult.files[activeFileIndex].content : "";
         outputWrap.innerHTML = `<div class="file-tabs">${fTabs}</div><pre class="code">${esc(content)}</pre>`;
         outputWrap.querySelectorAll(".file-tab").forEach((btn) => {
-          btn.onclick = () => {
-            activeFileIndex = parseInt(btn.dataset.fileIdx, 10);
-            renderPane();
-          };
+          btn.onclick = () => { activeFileIndex = parseInt(btn.dataset.fileIdx, 10); renderPane(); };
         });
       } else if (activeTab === "ir") {
-        outputWrap.innerHTML = `<pre class="code">${esc(lastResult.lowIRText || "(no IR generated)")}</pre>`;
+        outputWrap.innerHTML = `<pre class="code">${esc(lastResult.lowIRText || "(no IR)")}</pre>`;
       } else if (activeTab === "audit") {
         const a = lastResult.audit;
         const cards = a
           ? `<div class="metrics-grid">
               <div class="metric-card"><div class="k">Status</div><div class="v" style="font-size:13px">${esc(a.status)}</div></div>
               <div class="metric-card"><div class="k">Functions</div><div class="v">${a.totalFunctions}</div></div>
-              <div class="metric-card"><div class="k">Lowering Needed</div><div class="v">${a.loweringCount}</div></div>
+              <div class="metric-card"><div class="k">Lowering</div><div class="v">${a.loweringCount}</div></div>
               <div class="metric-card"><div class="k">Unsupported</div><div class="v" style="color:${a.unsupportedCount ? "#ef4444" : "#10b981"}">${a.unsupportedCount}</div></div>
             </div>`
           : "";
         const allDiags = [...(a ? a.diagnostics : []), ...(lastResult.diagnostics || [])];
         const list = allDiags.length
-          ? allDiags
-              .map(
-                (d) =>
-                  `<div class="diag-item diag-${esc(d.level)}"><strong>[${esc(d.level)}]</strong> <code>${esc(d.feature)} → ${esc(d.strategy)}</code><br/>${esc(d.message)}</div>`
-              )
-              .join("")
+          ? allDiags.map((d) => `<div class="diag-item diag-${esc(d.level)}"><strong>[${esc(d.level)}]</strong> <code>${esc(d.feature)} → ${esc(d.strategy)}</code><br/>${esc(d.message)}</div>`).join("")
           : `<div class="diag-item diag-Info">Clean native translation — 0 warnings, 0 unsupported features.</div>`;
         outputWrap.innerHTML = cards + list;
       } else if (activeTab === "tokens") {
-        const lines = (lastResult.tokens || [])
-          .slice(0, 400)
-          .map((t, idx) => `${String(idx).padStart(3, " ")}  L${String(t.line).padEnd(3, " ")}  ${t.kind.padEnd(12, " ")} ${JSON.stringify(t.value)}`)
-          .join("\n");
+        const lines = (lastResult.tokens || []).slice(0, 400).map((t, idx) => `${String(idx).padStart(3, " ")}  L${String(t.line).padEnd(3, " ")}  ${t.kind.padEnd(12, " ")} ${JSON.stringify(t.value)}`).join("\n");
         outputWrap.innerHTML = `<pre class="code">${esc(lines)}</pre>`;
       }
     }
 
-    document.querySelectorAll(".tab").forEach((btn) => {
-      btn.onclick = () => {
-        document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        activeTab = btn.dataset.tab;
-        renderPane();
-      };
-    });
+    function switchTab(name) {
+      document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+      activeTab = name;
+      renderPane();
+    }
 
+    document.querySelectorAll(".tab").forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
     presetSelect.onchange = () => {
       const p = PRESETS[presetSelect.value];
       editor.value = p.code;
       directionSelect.value = p.direction;
-      if (presetSelect.value === "dceDemo") document.getElementById("passDce").checked = true;
       activeFileIndex = 0;
       runCompile();
     };
-
     directionSelect.onchange = runCompile;
-    ["passPacked", "passStaticMut", "passTry", "passNorm", "passDce"].forEach((id) => {
+    ["passPacked", "passUnion", "passStaticMut", "passTry", "passFold", "passSynth", "passNorm", "passDce"].forEach((id) => {
       document.getElementById(id).onchange = runCompile;
     });
     document.getElementById("compileBtn").onclick = runCompile;
+    document.getElementById("verifyBtn").onclick = () => { runCompile(); switchTab("diff"); };
     document.getElementById("runTestsBtn").onclick = () => {
       lastTestRun = window.RattleBridgeTests.runAllTests(null);
-      document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === "tests"));
-      activeTab = "tests";
-      renderPane();
+      switchTab("tests");
     };
 
     let debounce = null;
@@ -609,9 +552,8 @@ pub unsafe fn halt_cpu() {
       debounce = setTimeout(runCompile, 120);
     });
 
-    // Boot with Preset 1 (Kernel GDT)
-    editor.value = PRESETS.gdt.code;
-    directionSelect.value = PRESETS.gdt.direction;
+    editor.value = PRESETS.capKernel.code;
+    directionSelect.value = PRESETS.capKernel.direction;
     runCompile();
   </script>
 </body>

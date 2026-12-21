@@ -17,3 +17,4 @@ rb-lowering = { path = "../rb-lowering" }
 rb-backend-rattle = { path = "../rb-backend-rattle" }
 rb-backend-rust = { path = "../rb-backend-rust" }
 rb-cargo = { path = "../rb-cargo" }
+rb-verifier = { path = "../rb-verifier" }

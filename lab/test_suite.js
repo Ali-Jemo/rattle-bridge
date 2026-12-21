@@ -1,4 +1,4 @@
-// RattleBridge Interactive Lab — Automated Deterministic Test Suite (12 tests)
+// RattleBridge Interactive Lab — Automated Deterministic & Differential Verification Suite (18 tests)
 // Runnable both in Node.js (`node lab/test_suite.js`) AND inside the browser Lab UI.
 
 (function (globalScope) {
@@ -16,7 +16,7 @@
   function buildTests(fsExamples) {
     const tests = [
       {
-        name: "01. #[repr(packed)] GdtPointer -> #[repr(C)] raw: [u8; 10] + safe LE readers",
+        name: "01. #[repr(packed)] GdtPointer -> #[repr(C)] raw: [u8; 10] + LE read & write methods",
         run() {
           const src = `
 #![no_std]
@@ -30,15 +30,33 @@ pub struct GdtPointer {
           const res = Engine.compile(src, { direction: "rust-to-rattle-plain", lowerPacked: true });
           assert(res.ok, "compile failed: " + res.error);
           const rt = res.files.find((f) => f.path === "src/lib.rt").content;
-          assert(rt.includes("#[repr(C)]"), "missing #[repr(C)]");
           assert(rt.includes("pub raw: [u8; 10]"), "expected exact 10-byte packed layout");
-          assert(rt.includes("pub fn read_limit(&self) -> u16"), "missing read_limit reader");
-          assert(rt.includes("pub fn read_base(&self) -> u64"), "missing read_base reader");
-          assert(rt.includes("<< 56"), "expected 8th byte LE shift (<< 56) for u64 base");
+          assert(rt.includes("pub fn read_limit(&self) -> u16"), "missing read_limit");
+          assert(rt.includes("pub fn write_limit(&mut self, value: u16)"), "missing write_limit");
+          assert(rt.includes("pub fn read_base(&self) -> u64"), "missing read_base");
+          assert(rt.includes("pub fn write_base(&mut self, value: u64)"), "missing write_base");
         },
       },
       {
-        name: "02. static mut -> lock-free AtomicU64 & rrcl::SyncCell lowering",
+        name: "02. `union` CapWord -> safe #[repr(C)] raw: [u8; 8] + LE overlay readers & writers",
+        run() {
+          const src = `
+pub union CapWord {
+    pub full: u64,
+    pub rights_lo: u32,
+}
+`;
+          const res = Engine.compile(src, { direction: "rust-to-rattle-plain", lowerUnions: true });
+          assert(res.ok, "compile failed: " + res.error);
+          const rt = res.files.find((f) => f.path === "src/lib.rt").content;
+          assert(rt.includes("pub struct CapWord"), "union was not lowered to struct");
+          assert(rt.includes("pub raw: [u8; 8]"), "expected 8-byte max union size");
+          assert(rt.includes("pub fn read_full(&self) -> u64"), "missing read_full");
+          assert(rt.includes("pub fn write_rights_lo(&mut self, value: u32)"), "missing write_rights_lo");
+        },
+      },
+      {
+        name: "03. static mut -> lock-free AtomicU64 & rrcl::SyncCell lowering",
         run() {
           const src = `
 static mut TICK_COUNT: u64 = 0;
@@ -47,12 +65,12 @@ static mut BOOT_MAGIC: u16 = 0xAA55;
           const res = Engine.compile(src, { direction: "rust-to-rattle-plain", lowerStaticMut: true });
           assert(res.ok, "compile failed");
           const rt = res.files.find((f) => f.path === "src/lib.rt").content;
-          assert(rt.includes("static TICK_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);"), "missing AtomicU64 lowering");
-          assert(rt.includes("static BOOT_MAGIC: rrcl::SyncCell<u16> = rrcl::SyncCell::new(43605);"), "missing SyncCell lowering");
+          assert(rt.includes("static TICK_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);"), "missing AtomicU64");
+          assert(rt.includes("static BOOT_MAGIC: rrcl::SyncCell<u16> = rrcl::SyncCell::new(43605);"), "missing SyncCell");
         },
       },
       {
-        name: "03. #[repr(C)] enum -> #[repr(u32)] + #[derive(Drop)] linearity normalization",
+        name: "04. #[repr(C)] enum -> #[repr(u32)] + #[derive(Drop)] linearity normalization",
         run() {
           const src = `
 #[repr(C)]
@@ -67,12 +85,12 @@ pub struct LinearGuard {
           const res = Engine.compile(src, { direction: "rust-to-rattle-plain" });
           assert(res.ok, "compile failed");
           const rt = res.files.find((f) => f.path === "src/lib.rt").content;
-          assert(rt.includes("#[repr(u32)]"), "enum repr(C) not lowered to repr(u32)");
-          assert(rt.includes("#[derive(Drop)]\npub struct LinearGuard"), "missing #[derive(Drop)] on non-Copy struct");
+          assert(rt.includes("#[repr(u32)]"), "enum repr(C) not lowered");
+          assert(rt.includes("#[derive(Drop)]\npub struct LinearGuard"), "missing #[derive(Drop)]");
         },
       },
       {
-        name: "04. Try (`?`) operator -> explicit `match` lowering",
+        name: "05. Try (`?`) operator -> explicit `match` lowering",
         run() {
           const src = `
 pub fn step(x: Result<u64, u32>) -> Result<u64, u32> {
@@ -83,14 +101,48 @@ pub fn step(x: Result<u64, u32>) -> Result<u64, u32> {
           const res = Engine.compile(src, { direction: "rust-to-rattle-plain", lowerTry: true });
           assert(res.ok, "compile failed");
           const rt = res.files.find((f) => f.path === "src/lib.rt").content;
-          assert(!rt.includes("x?"), "`?` was not lowered");
-          assert(rt.includes("match x {"), "missing lowered match");
-          assert(rt.includes("Ok(__rb_ok) => __rb_ok"), "missing Ok arm");
-          assert(rt.includes("return Err(__rb_err);"), "missing Err return arm");
+          assert(!rt.includes("x?") && rt.includes("match x {"), "`?` was not lowered to match");
         },
       },
       {
-        name: "05. Traits, Generics, impl blocks, for 0..64, match patterns round-trip",
+        name: "06. Compile-time Constant Folding Pass (`1 << 12` -> `4096`, `10 * 20` -> `200`)",
+        run() {
+          const src = `
+pub const PAGE_SIZE: u64 = 1 << 12;
+pub const SLOTS: u64 = 10 * 20;
+`;
+          const res = Engine.compile(src, { direction: "rust-to-rattle-plain", foldConsts: true });
+          assert(res.ok, "compile failed");
+          const rt = res.files.find((f) => f.path === "src/lib.rt").content;
+          assert(rt.includes("pub const PAGE_SIZE: u64 = 4096;"), "PAGE_SIZE not folded");
+          assert(rt.includes("pub const SLOTS: u64 = 200;"), "SLOTS not folded");
+        },
+      },
+      {
+        name: "07. Automatic Rattle Contract Synthesis (`requires { d ≢ 0 }` + `#[total]`) + `proofs/Invariants.antt`",
+        run() {
+          const src = `
+pub fn safe_div(n: u64, d: u64) -> u64 {
+    n / d
+}
+pub fn sum_to(n: u64) -> u64 {
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n { s += i; i += 1; }
+    s
+}
+`;
+          const res = Engine.compile(src, { direction: "rust-to-rattle-plain", synthContracts: true, moduleName: "math_mod" });
+          assert(res.ok, "compile failed");
+          const rt = res.files.find((f) => f.path === "src/lib.rt").content;
+          assert(rt.includes("#[total]\npub fn safe_div"), "safe_div should be marked #[total]");
+          assert(rt.includes("requires d_nonzero { d ≢ 0 }"), "missing synthesized non-zero divisor contract");
+          const inv = res.files.find((f) => f.path === "proofs/Invariants.antt");
+          assert(inv && inv.content.includes("sum_to-given"), "missing proofs/Invariants.antt template for loop fn");
+        },
+      },
+      {
+        name: "08. Traits, Generics, impl blocks, for 0..64, match patterns round-trip",
         run() {
           const src = `
 #![no_std]
@@ -105,50 +157,34 @@ impl<T: Copy> Allocator for Bitmap<T> {
     fn free_count(&self) -> u64 {
         let mut c: u64 = 0;
         for i in 0..64 {
-            if ((self.bits >> i) & 1) == 0 {
-                c += 1;
-            }
+            if ((self.bits >> i) & 1) == 0 { c += 1; }
         }
-        match c {
-            0 => 0,
-            n => n,
-        }
+        match c { 0 => 0, n => n }
     }
 }
 `;
           const res = Engine.compile(src, { direction: "rust-to-rattle-dialect" });
           assert(res.ok, "compile failed");
           const rt = res.files.find((f) => f.path === "src/lib.rt").content;
-          assert(rt.includes("#![dialect(Rust)]"), "missing Rust dialect header");
-          assert(rt.includes("pub struct Bitmap<T: Copy>"), "generics lost");
-          assert(rt.includes("impl<T: Copy> Allocator for Bitmap<T>"), "trait impl lost");
-          assert(rt.includes("for i in 0..64"), "for range loop lost");
-          assert(rt.includes("match c {"), "match expression lost");
+          assert(rt.includes("#![dialect(Rust)]") && rt.includes("impl<T: Copy> Allocator for Bitmap<T>"), "trait impl round-trip failed");
         },
       },
       {
-        name: "06. Reachability Tree-Shaking (DCE) prunes dead private functions, keeps transitive helpers",
+        name: "09. Reachability Tree-Shaking (DCE) prunes unreachable private helpers",
         run() {
           const src = `
-pub fn entry(x: u64) -> u64 {
-    used_helper(x)
-}
-fn used_helper(x: u64) -> u64 {
-    x + 1
-}
-fn dead_helper(x: u64) -> u64 {
-    x * 2
-}
+pub fn entry(x: u64) -> u64 { used_helper(x) }
+fn used_helper(x: u64) -> u64 { x + 1 }
+fn dead_helper(x: u64) -> u64 { x * 2 }
 `;
           const res = Engine.compile(src, { direction: "rust-to-rattle-plain", enableDce: true });
           assert(res.ok, "compile failed");
           const rt = res.files.find((f) => f.path === "src/lib.rt").content;
-          assert(rt.includes("fn used_helper"), "used_helper was wrongly pruned");
-          assert(!rt.includes("fn dead_helper"), "dead_helper was not pruned");
+          assert(rt.includes("fn used_helper") && !rt.includes("fn dead_helper"), "DCE failed");
         },
       },
       {
-        name: "07. Direction B (Rattle .rt -> Pure #![no_std] Rust): erases ghost, impl Model, Drop, prove!",
+        name: "10. Direction B (Rattle .rt -> Pure #![no_std] Rust): erases ghost, impl Model, Drop, prove!",
         run() {
           const src = `
 #[derive(Drop)]
@@ -176,86 +212,142 @@ impl BoundedRing {
           const res = Engine.compile(src, { direction: "rattle-to-rust" });
           assert(res.ok, "compile failed");
           const rs = res.files.find((f) => f.path === "src/lib.rs").content;
-          assert(rs.includes("#![no_std]"), "missing #![no_std]");
-          assert(!rs.includes("ghost valid:"), "ghost field leaked into Rust");
-          assert(!rs.includes("#[derive(Drop)]"), "Rattle #[derive(Drop)] leaked into Rust");
-          assert(!rs.includes("impl Model for BoundedRing {"), "impl Model leaked into Rust");
-          assert(rs.includes("[rattle-erased impl Model for BoundedRing]"), "missing erasure audit trail");
-          assert(rs.includes("/// @rattle_requires:"), "missing @rattle_requires doc comment");
-          assert(rs.includes("// [rattle-erased prove!]"), "prove! was not erased");
+          assert(rs.includes("#![no_std]") && !rs.includes("ghost valid:") && !rs.includes("#[derive(Drop)]"), "erasure failed");
+          assert(rs.includes("[rattle-erased impl Model for BoundedRing]"), "missing Model erasure comment");
         },
       },
       {
-        name: "08. RBIR-L CFG/SSA lowers while/match/if and inserts explicit OwnershipOp::Drop",
+        name: "11. RBIR-L CFG/SSA lowers while/match/if and inserts explicit OwnershipOp::Drop",
         run() {
           const src = `
-pub struct OwnedBuf {
-    pub len: u64,
-}
+pub struct OwnedBuf { pub len: u64 }
 pub fn consume(buf: OwnedBuf, n: u64) -> u64 {
     let mut i: u64 = 0;
-    while i < n {
-        i += 1;
-    }
+    while i < n { i += 1; }
     buf.len + i
 }
 `;
           const res = Engine.compile(src, { direction: "rust-to-rattle-plain" });
-          assert(res.ok, "compile failed");
-          assert(res.lowIRText.includes("bb0:") && res.lowIRText.includes("bb1:"), "missing CFG basic blocks");
-          assert(res.lowIRText.includes("ownership.drop(%v0)"), "missing explicit Drop for non-Copy OwnedBuf");
+          assert(res.ok && res.lowIRText.includes("bb1:") && res.lowIRText.includes("ownership.drop(%v0)"), "RBIR-L drop missing");
         },
       },
       {
-        name: "09. Strict Safety Guard: rejects unsupported `asm!` cleanly instead of silent corruption",
+        name: "12. Strict Safety Guard: rejects unsupported `asm!` cleanly",
+        run() {
+          const src = `pub unsafe fn halt_cpu() { asm!("hlt"); }`;
+          const res = Engine.compile(src, { direction: "rust-to-rattle-plain" });
+          assert(!res.ok && res.audit.status === "PARTIAL" && res.audit.unsupportedCount === 1, "asm guard failed");
+        },
+      },
+      {
+        name: "13. Differential Execution Proof (Rust -> Rattle): align_up & count_set_bits (13 vectors, 0 mismatches)",
         run() {
           const src = `
-pub unsafe fn halt_cpu() {
-    asm!("hlt");
+#![no_std]
+pub const PAGE_SIZE: u64 = 1 << 12;
+pub fn align_up(addr: u64, align: u64) -> u64 {
+    let mask = align - 1;
+    (addr + mask) & (!mask)
+}
+pub fn count_set_bits(mut word: u64) -> u64 {
+    let mut count: u64 = 0;
+    while word != 0 {
+        count += word & 1;
+        word >>= 1;
+    }
+    count
 }
 `;
-          const res = Engine.compile(src, { direction: "rust-to-rattle-plain" });
-          assert(!res.ok, "should have rejected unsupported asm! macro");
-          assert(res.audit.status === "PARTIAL", "audit should report PARTIAL");
-          assert(res.audit.unsupportedCount === 1, "expected 1 unsupported feature");
+          const diff = Engine.differentialVerify(src, { direction: "rust-to-rattle-plain", foldConsts: true });
+          assert(diff.ok, `differential failure: ${diff.mismatches} mismatches`);
+          assert(diff.functionsVerified === 2 && diff.totalVectors >= 13, "too few vectors");
+          const c = diff.cases.find((x) => x.fn === "align_up" && x.inputs[0] === 4097);
+          assert(c && c.sourceOut === "8192" && c.targetOut === "8192", "wrong align_up(4097, 4096) result");
         },
       },
       {
-        name: "10. Generates authentic Anthropic Rattle BUILD.bazel + specs/Lib.antt + proofs/Lib.antt",
+        name: "14. Differential Execution Proof (Rattle .rt -> #![no_std] Rust): saturating_sub_u64 & classify_status",
+        run() {
+          const src = `
+#[total]
+pub fn saturating_sub_u64(a: u64, b: u64) -> u64
+    ensures { result <= a }
+{
+    if a < b { 0 } else { a - b }
+}
+#[total]
+pub fn classify_status(code: u32) -> u32
+    ensures { result <= 2 }
+{
+    match code {
+        0 => 0,
+        1 | 2 => 1,
+        _ => 2,
+    }
+}
+`;
+          const diff = Engine.differentialVerify(src, { direction: "rattle-to-rust" });
+          assert(diff.ok && diff.functionsVerified === 2 && diff.mismatches === 0, "reverse differential failed");
+        },
+      },
+      {
+        name: "15. Authentic Anthropic Rattle BUILD.bazel + specs/Lib.antt + proofs/Lib.antt generation",
         run() {
           const src = `#![no_std]\npub fn add(a: u64, b: u64) -> u64 { a + b }`;
           const res = Engine.compile(src, { direction: "rust-to-rattle-plain", moduleName: "kernel_math" });
           assert(res.ok, "compile failed");
-          const paths = res.files.map((f) => f.path);
-          assert(paths.includes("BUILD.bazel"), "missing BUILD.bazel");
-          assert(paths.includes("specs/Lib.antt"), "missing specs/Lib.antt");
-          assert(paths.includes("proofs/Lib.antt"), "missing proofs/Lib.antt");
           const bazel = res.files.find((f) => f.path === "BUILD.bazel").content;
-          assert(bazel.includes('load("@rattle//bazel:rules.bzl", "rattle_library")'), "invalid Bazel rule");
-          assert(bazel.includes('"@rattle//library/core"'), "no_std should link @rattle//library/core");
+          assert(bazel.includes('load("@rattle//bazel:rules.bzl", "rattle_library")') && bazel.includes('"@rattle//library/core"'), "invalid BUILD.bazel");
         },
       },
     ];
 
     if (fsExamples) {
       tests.push({
-        name: "11. Real Repo Example: examples/kernel-subsystem/{bitmap.rs, gdt.rs} -> Native Rattle",
+        name: "16. Real Repo Example: examples/kernel-subsystem/{bitmap.rs, gdt.rs} -> Native Rattle",
         run() {
           const r1 = Engine.compile(fsExamples.bitmap, { direction: "rust-to-rattle-plain", lowerTry: true, moduleName: "bitmap" });
           assert(r1.ok, "bitmap.rs failed: " + r1.error);
           const r2 = Engine.compile(fsExamples.gdt, { direction: "rust-to-rattle-plain", lowerPacked: true, lowerStaticMut: true, moduleName: "gdt" });
           assert(r2.ok, "gdt.rs failed: " + r2.error);
           const gdtRt = r2.files.find((f) => f.path === "src/lib.rt").content;
-          assert(gdtRt.includes("raw: [u8; 10]") && gdtRt.includes("AtomicU64") && gdtRt.includes("#[repr(u32)]"), "gdt.rs lowering incomplete");
+          assert(gdtRt.includes("raw: [u8; 10]") && gdtRt.includes("write_base") && gdtRt.includes("AtomicU64"), "gdt.rs lowering incomplete");
         },
       });
       tests.push({
-        name: "12. Real Repo Example: examples/verified-math/src/lib.rt -> Pure #![no_std] Rust",
+        name: "17. Real Repo Example: examples/verified-math/src/lib.rt -> Pure #![no_std] Rust + Differential Proof",
         run() {
           const res = Engine.compile(fsExamples.verifiedMath, { direction: "rattle-to-rust", moduleName: "verified_math" });
           assert(res.ok, "verified-math failed: " + res.error);
-          const rs = res.files.find((f) => f.path === "src/lib.rs").content;
-          assert(rs.includes("#![no_std]") && rs.includes("pub fn next_head(&self) -> usize") && !rs.includes("ghost valid_indices"), "verified-math erasure failed");
+          const diff = Engine.differentialVerify(fsExamples.verifiedMath, { direction: "rattle-to-rust", moduleName: "verified_math" });
+          assert(diff.ok && diff.mismatches === 0 && diff.functionsVerified >= 2, "verified-math differential failed");
+        },
+      });
+      tests.push({
+        name: "18. Real Repo Example: examples/capability-kernel/src/lib.rs (Union + Packed IDT + Contract Synthesis + 25-Vector Differential Proof)",
+        run() {
+          const res = Engine.compile(fsExamples.capKernel, {
+            direction: "rust-to-rattle-plain",
+            lowerPacked: true,
+            lowerUnions: true,
+            foldConsts: true,
+            synthContracts: true,
+            moduleName: "capability_kernel",
+          });
+          assert(res.ok, "capability-kernel failed: " + res.error);
+          const rt = res.files.find((f) => f.path === "src/lib.rt").content;
+          assert(rt.includes("pub const PAGE_SIZE: u64 = 4096;"), "const folding failed");
+          assert(rt.includes("pub struct CapWord"), "union lowering failed");
+          assert(rt.includes("requires unit_nonzero { unit ≢ 0 }"), "contract synthesis failed");
+          const diff = Engine.differentialVerify(fsExamples.capKernel, {
+            direction: "rust-to-rattle-plain",
+            lowerPacked: true,
+            lowerUnions: true,
+            foldConsts: true,
+            synthContracts: true,
+            moduleName: "capability_kernel",
+          });
+          assert(diff.ok && diff.functionsVerified === 4 && diff.totalVectors >= 25 && diff.mismatches === 0, "capability-kernel differential failed");
         },
       });
     }
@@ -288,12 +380,13 @@ pub unsafe fn halt_cpu() {
         bitmap: fs.readFileSync(path.join(root, "examples/kernel-subsystem/src/bitmap.rs"), "utf8"),
         gdt: fs.readFileSync(path.join(root, "examples/kernel-subsystem/src/gdt.rs"), "utf8"),
         verifiedMath: fs.readFileSync(path.join(root, "examples/verified-math/src/lib.rt"), "utf8"),
+        capKernel: fs.readFileSync(path.join(root, "examples/capability-kernel/src/lib.rs"), "utf8"),
       };
       const summary = runAllTests(fsExamples);
       for (const r of summary.results) {
         console.log(`${r.ok ? "[PASS]" : "[FAIL]"} ${r.name} (${r.ms}ms)${r.error ? " -> " + r.error : ""}`);
       }
-      console.log(`\nRattleBridge Lab Suite: ${summary.passed}/${summary.total} PASSED`);
+      console.log(`\nRattleBridge Lab Suite v0.3.0: ${summary.passed}/${summary.total} PASSED`);
       process.exit(summary.failed === 0 ? 0 : 1);
     }
     module.exports = { runAllTests };

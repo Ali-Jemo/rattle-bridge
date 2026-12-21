@@ -15,7 +15,7 @@ use rb_ir::{
     FeatureUsage, FieldDef, Function, FunctionContracts, FunctionId, GenericParam, GhostFieldDef,
     ImplBlock, Literal, MatchArm, Module, Mutability, OverflowBehavior, Parameter, Pattern,
     ReceiverKind, ReprKind, SourceLanguage, StaticDef, Stmt, StructDef, TraitDef, TraitMethodSig,
-    Type, TypeId, UnaryOperator, ValueId, Visibility,
+    Type, TypeId, UnaryOperator, UnionDef, ValueId, Visibility,
 };
 
 // ============================================================================
@@ -672,15 +672,7 @@ impl<'a> Parser<'a> {
             } else if self.check_kw("impl") {
                 module.impls.push(self.parse_impl()?);
             } else if self.check_kw("union") {
-                let line = self.peek().line;
-                self.advance();
-                let name = self.expect_ident()?;
-                let _ = self.capture_raw_braced()?;
-                self.features.push(FeatureUsage {
-                    feature: "union_types".to_string(),
-                    location: format!("line {line}: union {name}"),
-                    detail: "Rattle has no `union`; must be lowered to byte-array representation".to_string(),
-                });
+                module.unions.push(self.parse_union(vis, attrs)?);
             } else if self.check_kw("const") && !self.is_const_fn() {
                 module.consts.push(self.parse_const(vis)?);
             } else if self.check_kw("static") {
@@ -806,6 +798,41 @@ impl<'a> Parser<'a> {
             derives: attrs.derives,
             fields,
             ghost_fields,
+        })
+    }
+
+    fn parse_union(&mut self, visibility: Visibility, attrs: ParsedAttrs) -> BridgeResult<UnionDef> {
+        let line = self.peek().line;
+        self.expect_kw("union")?;
+        let name = self.expect_ident()?;
+        let generics = self.parse_generics()?;
+        self.skip_where_clause();
+        self.features.push(FeatureUsage {
+            feature: "union_types".to_string(),
+            location: format!("line {line}: union {name}"),
+            detail: "Rattle lacks `union`; lowered to safe byte-array struct + LE readers/writers".to_string(),
+        });
+        self.expect(&TokenKind::LBrace)?;
+        let mut fields = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            let fvis = self.parse_visibility();
+            let fname = self.expect_ident()?;
+            self.expect(&TokenKind::Colon)?;
+            let fty = self.parse_type()?;
+            fields.push(FieldDef { visibility: fvis, name: fname, ty: fty });
+            self.eat(&TokenKind::Comma);
+        }
+        self.expect(&TokenKind::RBrace)?;
+        let id = TypeId(self.next_type_id);
+        self.next_type_id += 1;
+        Ok(UnionDef {
+            id,
+            visibility,
+            name,
+            generics,
+            repr: attrs.repr,
+            derives: attrs.derives,
+            fields,
         })
     }
 

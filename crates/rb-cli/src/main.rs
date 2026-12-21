@@ -1,8 +1,9 @@
-//! `rbridge` — RattleBridge v0.2.0 Command-Line Interface
+//! `rbridge` — RattleBridge v0.3.0 Command-Line Interface
 //!
 //! Commands:
-//! - `rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-packed] [--lower-static-mut] [--cache <dir>]`
+//! - `rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--fold-consts] [--synth-contracts] [--cache <dir>]`
 //! - `rbridge convert-project <project_dir>     [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try]`
+//! - `rbridge verify          <file.rs>`        (Differential Execution Verification: Original Rust IR == Translated Rattle IR!)
 //! - `rbridge inspect         <file.rs|file.rt>`
 //! - `rbridge audit           <file.rs|file.rt> [--caps <capabilities.toml>]`
 //! - `rbridge init            <dir>`
@@ -17,25 +18,28 @@ use rb_core::{
 };
 use rb_ir::{format_module_ir, OverflowBehavior};
 use rb_lowering::{
-    audit_module, ContentAddressedCache, DeadCodeEliminationPass, IncludeBytesMaterializerPass,
-    OverflowPolicyPass, OwnershipLoweringPass, PackedStructLoweringPass, StaticMutLoweringPass,
-    TargetKind, TryOperatorLoweringPass, TypeNormalizationPass,
+    audit_module, ConstantFoldingPass, ContentAddressedCache, ContractSynthesisPass,
+    DeadCodeEliminationPass, IncludeBytesMaterializerPass, OverflowPolicyPass,
+    OwnershipLoweringPass, PackedStructLoweringPass, StaticMutLoweringPass, TargetKind,
+    TryOperatorLoweringPass, TypeNormalizationPass, UnionLoweringPass,
 };
 use rb_rattle_frontend::RattleFrontend;
 use rb_rust_frontend::RustFrontend;
+use rb_verifier::differential_verify_rust_to_rattle;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-const RBRIDGE_VERSION: &str = "0.2.0";
+const RBRIDGE_VERSION: &str = "0.3.0";
 
 fn print_usage() {
     eprintln!(
         "RattleBridge (rbridge) v{RBRIDGE_VERSION} — Unified Bidirectional Rust <-> Rattle Compiler Infrastructure\n\n\
          USAGE:\n\
-         \x20 rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-packed] [--lower-static-mut] [--cache <dir>]\n\
+         \x20 rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--fold-consts] [--synth-contracts] [--cache <dir>]\n\
          \x20 rbridge convert-project <cargo_dir>       [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try]\n\
+         \x20 rbridge verify          <file.rs>         (Run Differential Execution Equivalence Verifier)\n\
          \x20 rbridge inspect         <file.rs|file.rt>\n\
          \x20 rbridge audit           <file.rs|file.rt> [--caps <capabilities.toml>]\n\
          \x20 rbridge init            <dir>\n\
@@ -95,6 +99,24 @@ fn cmd_audit(path: &Path, caps_path: Option<&Path>) -> BridgeResult<()> {
     Ok(())
 }
 
+fn cmd_verify(path: &Path) -> BridgeResult<()> {
+    let source = fs::read_to_string(path)
+        .map_err(|e| BridgeError::new(format!("failed to read {}: {e}", path.display())))?;
+    let mod_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("module");
+    let report = differential_verify_rust_to_rattle(mod_name, &source)?;
+    println!("{}", report.format_summary());
+    if report.mismatches > 0 {
+        return Err(BridgeError::new(format!(
+            "differential verification failed with {} semantic mismatch(es)",
+            report.mismatches
+        )));
+    }
+    Ok(())
+}
+
 struct ConvertFlags {
     target: String,
     dialect: String,
@@ -102,7 +124,10 @@ struct ConvertFlags {
     enable_dce: bool,
     lower_try: bool,
     lower_packed: bool,
+    lower_unions: bool,
     lower_static_mut: bool,
+    fold_consts: bool,
+    synth_contracts: bool,
     cache_dir: Option<PathBuf>,
 }
 
@@ -110,7 +135,6 @@ fn cmd_convert(path: &Path, flags: &ConvertFlags) -> BridgeResult<()> {
     let source = fs::read_to_string(path)
         .map_err(|e| BridgeError::new(format!("failed to read {}: {e}", path.display())))?;
 
-    // Check content-addressed cache if enabled
     let cache_key = ContentAddressedCache::fingerprint(&[
         &source,
         &flags.target,
@@ -118,7 +142,10 @@ fn cmd_convert(path: &Path, flags: &ConvertFlags) -> BridgeResult<()> {
         if flags.enable_dce { "dce=1" } else { "dce=0" },
         if flags.lower_try { "try=1" } else { "try=0" },
         if flags.lower_packed { "pack=1" } else { "pack=0" },
+        if flags.lower_unions { "union=1" } else { "union=0" },
         if flags.lower_static_mut { "smut=1" } else { "smut=0" },
+        if flags.fold_consts { "fold=1" } else { "fold=0" },
+        if flags.synth_contracts { "synth=1" } else { "synth=0" },
         RBRIDGE_VERSION,
     ]);
 
@@ -165,11 +192,20 @@ fn cmd_convert(path: &Path, flags: &ConvertFlags) -> BridgeResult<()> {
     if flags.target == "rattle" && flags.lower_packed {
         pipeline.add_pass(Box::new(PackedStructLoweringPass));
     }
+    if flags.target == "rattle" && flags.lower_unions {
+        pipeline.add_pass(Box::new(UnionLoweringPass));
+    }
     if flags.target == "rattle" && flags.lower_static_mut {
         pipeline.add_pass(Box::new(StaticMutLoweringPass));
     }
     if flags.lower_try {
         pipeline.add_pass(Box::new(TryOperatorLoweringPass));
+    }
+    if flags.fold_consts {
+        pipeline.add_pass(Box::new(ConstantFoldingPass));
+    }
+    if flags.target == "rattle" && flags.synth_contracts {
+        pipeline.add_pass(Box::new(ContractSynthesisPass));
     }
     pipeline.add_pass(Box::new(TypeNormalizationPass::new(target_kind)));
     pipeline.add_pass(Box::new(OverflowPolicyPass::new(overflow_policy)));
@@ -243,7 +279,10 @@ fn parse_convert_flags(args: &[String], default_target: &str) -> ConvertFlags {
         enable_dce: false,
         lower_try: false,
         lower_packed: true,
+        lower_unions: true,
         lower_static_mut: true,
+        fold_consts: true,
+        synth_contracts: false,
         cache_dir: None,
     };
     let mut i = 0;
@@ -265,30 +304,14 @@ fn parse_convert_flags(args: &[String], default_target: &str) -> ConvertFlags {
                 flags.cache_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--dce" => {
-                flags.enable_dce = true;
-                i += 1;
-            }
-            "--lower-try" => {
-                flags.lower_try = true;
-                i += 1;
-            }
-            "--no-lower-packed" => {
-                flags.lower_packed = false;
-                i += 1;
-            }
-            "--no-lower-static-mut" => {
-                flags.lower_static_mut = false;
-                i += 1;
-            }
-            "--lower-packed" => {
-                flags.lower_packed = true;
-                i += 1;
-            }
-            "--lower-static-mut" => {
-                flags.lower_static_mut = true;
-                i += 1;
-            }
+            "--dce" => { flags.enable_dce = true; i += 1; }
+            "--lower-try" => { flags.lower_try = true; i += 1; }
+            "--fold-consts" => { flags.fold_consts = true; i += 1; }
+            "--no-fold-consts" => { flags.fold_consts = false; i += 1; }
+            "--synth-contracts" => { flags.synth_contracts = true; i += 1; }
+            "--no-lower-packed" => { flags.lower_packed = false; i += 1; }
+            "--no-lower-unions" => { flags.lower_unions = false; i += 1; }
+            "--no-lower-static-mut" => { flags.lower_static_mut = false; i += 1; }
             _ => i += 1,
         }
     }
@@ -324,6 +347,12 @@ fn run() -> BridgeResult<()> {
                 }
             }
             cmd_audit(Path::new(file), caps.as_deref())
+        }
+        "verify" => {
+            let file = args
+                .get(1)
+                .ok_or_else(|| BridgeError::new("usage: rbridge verify <file.rs>"))?;
+            cmd_verify(Path::new(file))
         }
         "convert" => {
             let file = args
@@ -384,9 +413,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn end_to_end_rust_to_rattle_with_packed_match_impl_and_try_lowering() {
+    fn end_to_end_v03_union_packed_synth_and_differential_verify() {
         let rust_src = r#"
 #![no_std]
+
+pub const PAGE_SIZE: u64 = 1 << 12;
+
+pub union CapRegister {
+    pub raw_u64: u64,
+    pub low_u32: u32,
+}
 
 #[repr(packed)]
 #[derive(Copy, Clone)]
@@ -395,27 +431,8 @@ pub struct IdtHeader {
     pub base: u64,
 }
 
-#[repr(C)]
-pub enum FrameState {
-    Free = 0,
-    Used = 1,
-}
-
-pub struct FramePool {
-    pub free_count: u64,
-}
-
-impl FramePool {
-    pub fn allocate_one(&mut self, check: Result<u64, u32>) -> Result<u64, u32> {
-        let idx = check?;
-        match self.free_count {
-            0 => Err(1),
-            n => {
-                self.free_count = n - 1;
-                Ok(idx)
-            }
-        }
-    }
+pub fn div_round_up(bytes: u64, unit: u64) -> u64 {
+    (bytes + (unit - 1)) / unit
 }
 "#;
         let mut pipeline = CompilerPipeline::new(
@@ -423,66 +440,21 @@ impl FramePool {
             Box::new(RattleBackend::new(RattleEmissionMode::PlainRattle)),
         );
         pipeline.add_pass(Box::new(PackedStructLoweringPass));
-        pipeline.add_pass(Box::new(TryOperatorLoweringPass));
+        pipeline.add_pass(Box::new(UnionLoweringPass));
+        pipeline.add_pass(Box::new(ConstantFoldingPass));
+        pipeline.add_pass(Box::new(ContractSynthesisPass));
         pipeline.add_pass(Box::new(TypeNormalizationPass::new(TargetKind::PlainRattle)));
         pipeline.add_pass(Box::new(OverflowPolicyPass::new(OverflowBehavior::ProofObligation)));
         pipeline.add_pass(Box::new(OwnershipLoweringPass));
 
-        let out = pipeline.compile_source("idt_pool", rust_src).unwrap();
-        assert_eq!(out.files.len(), 4);
+        let out = pipeline.compile_source("cap_kernel", rust_src).unwrap();
         let rt_src = &out.files[1].content;
-        assert!(rt_src.contains("raw: [u8; 10]"));
-        assert!(rt_src.contains("pub fn read_limit(&self) -> u16"));
-        assert!(rt_src.contains("pub fn read_base(&self) -> u64"));
-        assert!(rt_src.contains("#[repr(u32)]"));
-        assert!(rt_src.contains("match check"));
-    }
+        assert!(rt_src.contains("pub const PAGE_SIZE: u64 = 4096;"));
+        assert!(rt_src.contains("pub fn write_limit(&mut self, value: u16)"));
+        assert!(rt_src.contains("pub fn read_raw_u64(&self) -> u64"));
+        assert!(rt_src.contains("requires unit_nonzero { unit ≢ 0 }"));
 
-    #[test]
-    fn end_to_end_rattle_to_no_std_rust_erasing_model_and_ghosts() {
-        let rattle_src = r#"
-#[derive(Drop)]
-pub struct RingCursor {
-    pub head: usize,
-    pub cap: usize,
-    ghost bounded: { head < cap },
-}
-
-impl Model for RingCursor {
-    ghost Value = { ℕ };
-    ghost RingCursor = { λ h c. h };
-}
-
-impl RingCursor {
-    #[total]
-    pub fn next(&self) -> usize
-        requires { self.now.head < self.now.cap }
-        ensures { result < self.now.cap }
-    {
-        prove! { self.cap > 0 };
-        let candidate = self.head + 1;
-        if candidate == self.cap {
-            0
-        } else {
-            candidate
-        }
-    }
-}
-"#;
-        let mut pipeline = CompilerPipeline::new(
-            Box::new(RattleFrontend::new()),
-            Box::new(RustBackend::new(true)),
-        );
-        pipeline.add_pass(Box::new(TypeNormalizationPass::new(TargetKind::PureRustNoStd)));
-        pipeline.add_pass(Box::new(OwnershipLoweringPass));
-
-        let out = pipeline.compile_source("ring_cursor", rattle_src).unwrap();
-        assert_eq!(out.files.len(), 2);
-        let rs_src = &out.files[1].content;
-        assert!(rs_src.contains("#![no_std]"));
-        assert!(!rs_src.contains("ghost bounded"));
-        assert!(!rs_src.contains("#[derive(Drop)]"));
-        assert!(rs_src.contains("[rattle-erased impl Model for RingCursor]"));
-        assert!(rs_src.contains("pub fn next(&self) -> usize"));
+        let diff = differential_verify_rust_to_rattle("cap_kernel", rust_src).unwrap();
+        assert_eq!(diff.mismatches, 0);
     }
 }

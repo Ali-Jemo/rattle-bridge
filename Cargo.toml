@@ -9,12 +9,13 @@ members = [
     "crates/rb-backend-rattle",
     "crates/rb-backend-rust",
     "crates/rb-cargo",
+    "crates/rb-verifier",
     "crates/rattle-core-rs",
     "crates/rb-cli",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "RattleBridge — Unified Bidirectional Language Infrastructure between Rust and Anthropic's Rattle"

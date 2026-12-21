@@ -341,6 +341,17 @@ pub struct StructDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnionDef {
+    pub id: TypeId,
+    pub visibility: Visibility,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub repr: ReprKind,
+    pub derives: Vec<String>,
+    pub fields: Vec<FieldDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumVariant {
     pub name: String,
     pub fields: Vec<Type>,
@@ -638,6 +649,7 @@ pub struct Module {
     pub submodules: Vec<(Visibility, String)>,
     pub imports: Vec<String>,
     pub structs: Vec<StructDef>,
+    pub unions: Vec<UnionDef>,
     pub enums: Vec<EnumDef>,
     pub traits: Vec<TraitDef>,
     pub impls: Vec<ImplBlock>,

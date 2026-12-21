@@ -513,6 +513,7 @@
         consts: [],
         statics: [],
         structs: [],
+        unions: [],
         enums: [],
         traits: [],
         impls: [],
@@ -564,15 +565,7 @@
         } else if (this.checkKw("impl")) {
           mod.impls.push(this.parseImpl());
         } else if (this.checkKw("union")) {
-          const line = this.peek().line;
-          this.advance();
-          const uname = this.expectIdent();
-          this.captureDelimited("LBrace", "RBrace");
-          this.features.push({
-            feature: "union_types",
-            location: `line ${line}: union ${uname}`,
-            detail: "Rattle lacks `union`; requires byte-array lowering",
-          });
+          mod.unions.push(this.parseUnion(vis, attrs));
         } else if (this.checkKw("const") && !this.isConstFn()) {
           mod.consts.push(this.parseConst(vis));
         } else if (this.checkKw("static")) {
@@ -629,6 +622,31 @@
       }
       this.expect("RBrace");
       return { vis, name, generics, repr: attrs.repr, derives: attrs.derives, fields, ghostFields };
+    }
+
+    parseUnion(vis, attrs) {
+      const line = this.peek().line;
+      this.expectKw("union");
+      const name = this.expectIdent();
+      const generics = this.parseGenerics();
+      this.skipWhereClause();
+      this.features.push({
+        feature: "union_types",
+        location: `line ${line}: union ${name}`,
+        detail: "Rattle lacks `union`; lowered to safe byte-array struct + LE readers/writers",
+      });
+      this.expect("LBrace");
+      const fields = [];
+      while (!this.check("RBrace") && !this.atEof()) {
+        const fvis = this.parseVisibility();
+        const fname = this.expectIdent();
+        this.expect("Colon");
+        const fty = this.parseType();
+        fields.push({ vis: fvis, name: fname, ty: fty });
+        this.eat("Comma");
+      }
+      this.expect("RBrace");
+      return { vis, name, generics, repr: attrs.repr, derives: attrs.derives, fields };
     }
 
     parseEnum(vis, attrs) {
@@ -1480,6 +1498,84 @@
   // ==========================================================================
   // 5. Semantic Lowering Passes
   // ==========================================================================
+  function makeLeReader(fname, fty, offset, sz) {
+    if (!["u8", "u16", "u32", "u64"].includes(fty)) return null;
+    let acc = null;
+    for (let b = 0; b < sz; b++) {
+      const byteCast = {
+        kind: "Cast",
+        expr: {
+          kind: "Index",
+          base: { kind: "Field", base: { kind: "Var", name: "self" }, field: "raw" },
+          index: { kind: "Literal", lit: "Int", value: offset + b },
+        },
+        ty: fty,
+      };
+      const shifted = b === 0 ? byteCast : {
+        kind: "Binary",
+        op: "<<",
+        left: byteCast,
+        right: { kind: "Literal", lit: "Int", value: b * 8 },
+        overflow: "Wrapping",
+      };
+      acc = acc === null ? shifted : { kind: "Binary", op: "|", left: acc, right: shifted, overflow: "Wrapping" };
+    }
+    const m = {
+      vis: "pub",
+      name: `read_${fname}`,
+      generics: [],
+      receiver: "&self",
+      isUnsafe: false,
+      isConst: false,
+      params: [],
+      returnType: fty,
+      contracts: { isTotal: false, neverPanics: false, unconfined: false, requires: [], ensures: [] },
+      body: [{ kind: "TailExpr", expr: acc }],
+      lowIR: null,
+    };
+    m.lowIR = lowerToLowIR(m);
+    return m;
+  }
+
+  function makeLeWriter(fname, fty, offset, sz) {
+    if (!["u8", "u16", "u32", "u64"].includes(fty)) return null;
+    const stmts = [];
+    for (let b = 0; b < sz; b++) {
+      const shifted = b === 0
+        ? { kind: "Var", name: "value" }
+        : { kind: "Binary", op: ">>", left: { kind: "Var", name: "value" }, right: { kind: "Literal", lit: "Int", value: b * 8 }, overflow: "Wrapping" };
+      const masked = {
+        kind: "Cast",
+        expr: { kind: "Binary", op: "&", left: shifted, right: { kind: "Literal", lit: "Int", value: 255 }, overflow: "Wrapping" },
+        ty: "u8",
+      };
+      stmts.push({
+        kind: "Assign",
+        target: {
+          kind: "Index",
+          base: { kind: "Field", base: { kind: "Var", name: "self" }, field: "raw" },
+          index: { kind: "Literal", lit: "Int", value: offset + b },
+        },
+        value: masked,
+      });
+    }
+    const m = {
+      vis: "pub",
+      name: `write_${fname}`,
+      generics: [],
+      receiver: "&mut self",
+      isUnsafe: false,
+      isConst: false,
+      params: [{ name: "value", mutable: false, ty: fty }],
+      returnType: "()",
+      contracts: { isTotal: false, neverPanics: false, unconfined: false, requires: [], ensures: [] },
+      body: stmts,
+      lowIR: null,
+    };
+    m.lowIR = lowerToLowIR(m);
+    return m;
+  }
+
   function runPackedStructLowering(mod) {
     const diags = [];
     const newImpls = [];
@@ -1499,43 +1595,10 @@
         s.fields = [{ vis: "pub", name: "raw", ty: `[u8; ${offset}]` }];
         const methods = [];
         for (const fl of layouts) {
-          if (["u8", "u16", "u32", "u64"].includes(fl.ty)) {
-            let acc = null;
-            for (let b = 0; b < fl.sz; b++) {
-              const byteCast = {
-                kind: "Cast",
-                expr: {
-                  kind: "Index",
-                  base: { kind: "Field", base: { kind: "Var", name: "self" }, field: "raw" },
-                  index: { kind: "Literal", lit: "Int", value: fl.offset + b },
-                },
-                ty: fl.ty,
-              };
-              const shifted = b === 0 ? byteCast : {
-                kind: "Binary",
-                op: "<<",
-                left: byteCast,
-                right: { kind: "Literal", lit: "Int", value: b * 8 },
-                overflow: "Wrapping",
-              };
-              acc = acc === null ? shifted : { kind: "Binary", op: "|", left: acc, right: shifted, overflow: "Wrapping" };
-            }
-            const m = {
-              vis: "pub",
-              name: `read_${fl.name}`,
-              generics: [],
-              receiver: "&self",
-              isUnsafe: false,
-              isConst: false,
-              params: [],
-              returnType: fl.ty,
-              contracts: { isTotal: false, neverPanics: false, unconfined: false, requires: [], ensures: [] },
-              body: [{ kind: "TailExpr", expr: acc }],
-              lowIR: null,
-            };
-            m.lowIR = lowerToLowIR(m);
-            methods.push(m);
-          }
+          const rm = makeLeReader(fl.name, fl.ty, fl.offset, fl.sz);
+          const wm = makeLeWriter(fl.name, fl.ty, fl.offset, fl.sz);
+          if (rm) methods.push(rm);
+          if (wm) methods.push(wm);
         }
         if (methods.length) {
           newImpls.push({ generics: s.generics.slice(), traitName: null, targetType: s.name, ghostDefs: [], methods });
@@ -1544,12 +1607,407 @@
           level: "Info",
           feature: "repr_packed",
           strategy: "lowering",
-          message: `Lowered #[repr(packed)] struct \`${s.name}\` -> #[repr(C)] \`raw: [u8; ${offset}]\` + ${methods.length} safe LE reader(s)`,
+          message: `Lowered #[repr(packed)] struct \`${s.name}\` -> #[repr(C)] \`raw: [u8; ${offset}]\` + ${methods.length} safe LE read/write method(s)`,
         });
       }
     }
     mod.impls.push(...newImpls);
     return diags;
+  }
+
+  function runUnionLowering(mod) {
+    const diags = [];
+    const unions = mod.unions.splice(0, mod.unions.length);
+    for (const u of unions) {
+      let maxSz = 0;
+      for (const f of u.fields) {
+        const sz = fixedByteSize(f.ty);
+        if (sz && sz > maxSz) maxSz = sz;
+      }
+      if (maxSz === 0) maxSz = 8;
+      const derives = u.derives.slice();
+      if (!derives.includes("Copy")) derives.push("Copy");
+      if (!derives.includes("Clone")) derives.push("Clone");
+      mod.structs.push({
+        vis: u.vis,
+        name: u.name,
+        generics: u.generics.slice(),
+        repr: "C",
+        derives,
+        fields: [{ vis: "pub", name: "raw", ty: `[u8; ${maxSz}]` }],
+        ghostFields: [],
+      });
+      const methods = [];
+      for (const f of u.fields) {
+        const sz = fixedByteSize(f.ty);
+        if (sz) {
+          const rm = makeLeReader(f.name, f.ty, 0, sz);
+          const wm = makeLeWriter(f.name, f.ty, 0, sz);
+          if (rm) methods.push(rm);
+          if (wm) methods.push(wm);
+        }
+      }
+      if (methods.length) {
+        mod.impls.push({ generics: u.generics.slice(), traitName: null, targetType: u.name, ghostDefs: [], methods });
+      }
+      diags.push({
+        level: "Info",
+        feature: "union_types",
+        strategy: "lowering",
+        message: `Lowered \`union ${u.name}\` -> #[repr(C)] \`raw: [u8; ${maxSz}]\` + ${methods.length} LE overlay method(s)`,
+      });
+    }
+    return diags;
+  }
+
+  function runConstantFolding(mod) {
+    let folded = 0;
+    const foldExpr = (e) => {
+      if (!e || typeof e !== "object") return e;
+      if (e.kind === "Binary") {
+        e.left = foldExpr(e.left);
+        e.right = foldExpr(e.right);
+        if (e.left.kind === "Literal" && e.left.lit === "Int" && e.right.kind === "Literal" && e.right.lit === "Int") {
+          const a = BigInt(e.left.value), b = BigInt(e.right.value);
+          let val = null;
+          if (e.op === "+") val = a + b;
+          else if (e.op === "-" && a >= b) val = a - b;
+          else if (e.op === "*") val = a * b;
+          else if (e.op === "/" && b !== 0n) val = a / b;
+          else if (e.op === "%" && b !== 0n) val = a % b;
+          else if (e.op === "&") val = a & b;
+          else if (e.op === "|") val = a | b;
+          else if (e.op === "^") val = a ^ b;
+          else if (e.op === "<<" && b < 53n) val = a << b;
+          else if (e.op === ">>" && b < 53n) val = a >> b;
+          if (val !== null && val <= BigInt(Number.MAX_SAFE_INTEGER)) {
+            folded++;
+            return { kind: "Literal", lit: "Int", value: Number(val) };
+          }
+        }
+      }
+      if (e.operand) e.operand = foldExpr(e.operand);
+      if (e.expr) e.expr = foldExpr(e.expr);
+      if (e.args) e.args = e.args.map(foldExpr);
+      if (e.condition) e.condition = foldExpr(e.condition);
+      if (e.thenBranch) foldStmts(e.thenBranch);
+      if (e.elseBranch) foldStmts(e.elseBranch);
+      if (e.scrutinee) e.scrutinee = foldExpr(e.scrutinee);
+      if (e.arms) e.arms.forEach((a) => foldStmts(a.body));
+      return e;
+    };
+    const foldStmts = (stmts) => {
+      for (const s of stmts) {
+        if (s.value) s.value = foldExpr(s.value);
+        if (s.expr) s.expr = foldExpr(s.expr);
+        if (s.condition) s.condition = foldExpr(s.condition);
+        if (s.body) foldStmts(s.body);
+        if (s.thenBranch) foldStmts(s.thenBranch);
+        if (s.elseBranch) foldStmts(s.elseBranch);
+      }
+    };
+    mod.consts.forEach((c) => { c.value = foldExpr(c.value); });
+    mod.statics.forEach((st) => { st.value = foldExpr(st.value); });
+    mod.functions.forEach((f) => { foldStmts(f.body); f.lowIR = lowerToLowIR(f); });
+    mod.impls.forEach((imp) => imp.methods.forEach((m) => { foldStmts(m.body); m.lowIR = lowerToLowIR(m); }));
+    return folded > 0
+      ? [{ level: "Info", feature: "const_eval", strategy: "native", message: `Folded ${folded} compile-time constant expression(s) in RBIR` }]
+      : [];
+  }
+
+  function runContractSynthesis(mod) {
+    let count = 0;
+    const synthFn = (fn) => {
+      const pnames = new Set(fn.params.map((p) => p.name));
+      const nonzero = new Set();
+      let hasLoop = false;
+      const scanE = (e) => {
+        if (!e || typeof e !== "object") return;
+        if (e.kind === "Binary" && (e.op === "/" || e.op === "%") && e.right.kind === "Var" && pnames.has(e.right.name)) {
+          nonzero.add(e.right.name);
+        }
+        if (e.left) scanE(e.left);
+        if (e.right) scanE(e.right);
+        if (e.operand) scanE(e.operand);
+        if (e.expr) scanE(e.expr);
+        if (e.args) e.args.forEach(scanE);
+        if (e.condition) scanE(e.condition);
+        if (e.thenBranch) scanS(e.thenBranch);
+        if (e.elseBranch) scanS(e.elseBranch);
+        if (e.arms) e.arms.forEach((a) => scanS(a.body));
+      };
+      const scanS = (stmts) => {
+        for (const s of stmts) {
+          if (s.kind === "While" || s.kind === "For" || s.kind === "Loop") hasLoop = true;
+          if (s.value) scanE(s.value);
+          if (s.expr) scanE(s.expr);
+          if (s.condition) scanE(s.condition);
+          if (s.body) scanS(s.body);
+          if (s.thenBranch) scanS(s.thenBranch);
+          if (s.elseBranch) scanS(s.elseBranch);
+        }
+      };
+      scanS(fn.body);
+      for (const p of nonzero) {
+        const expr = `${p} ≢ 0`;
+        if (!fn.contracts.requires.some((r) => r.expression === expr)) {
+          fn.contracts.requires.push({ name: `${p}_nonzero`, expression: expr });
+          count++;
+        }
+      }
+      if (!hasLoop && !fn.isUnsafe && !fn.contracts.unconfined && !fn.contracts.isTotal) {
+        fn.contracts.isTotal = true;
+        count++;
+      }
+    };
+    mod.functions.forEach(synthFn);
+    mod.impls.forEach((imp) => imp.methods.forEach(synthFn));
+    return count > 0
+      ? [{ level: "Info", feature: "contracts_requires_ensures", strategy: "native", message: `Synthesized ${count} Rattle contract obligation(s) / #[total] marker(s)` }]
+      : [];
+  }
+
+  // ==========================================================================
+  // 8. Deterministic RBIR Evaluator & Differential Verification Engine
+  // ==========================================================================
+  const MASK64 = (1n << 64n) - 1n;
+
+  function evalFunction(mod, fnName, rawArgs) {
+    let steps = 0;
+    const MAX_STEPS = 50000;
+    const consts = new Map();
+
+    const tick = () => {
+      if (++steps > MAX_STEPS) throw { panic: "step_budget_exceeded" };
+    };
+    const asBig = (v) => {
+      if (typeof v === "bigint") return v;
+      if (typeof v === "boolean") return v ? 1n : 0n;
+      throw { panic: `expected int, got ${v}` };
+    };
+    const asBool = (v) => (typeof v === "boolean" ? v : asBig(v) !== 0n);
+
+    function evalBin(op, l, r) {
+      if (op === "&&") return asBool(l) && asBool(r);
+      if (op === "||") return asBool(l) || asBool(r);
+      const a = asBig(l), b = asBig(r);
+      switch (op) {
+        case "+": { const s = a + b; if (s > MASK64) throw { panic: "add_overflow" }; return s; }
+        case "-": { if (a < b) throw { panic: "sub_underflow" }; return a - b; }
+        case "*": { const p = a * b; if (p > MASK64) throw { panic: "mul_overflow" }; return p; }
+        case "/": { if (b === 0n) throw { panic: "div_by_zero" }; return a / b; }
+        case "%": { if (b === 0n) throw { panic: "rem_by_zero" }; return a % b; }
+        case "==": return a === b;
+        case "!=": return a !== b;
+        case "<": return a < b;
+        case "<=": return a <= b;
+        case ">": return a > b;
+        case ">=": return a >= b;
+        case "&": return a & b;
+        case "|": return a | b;
+        case "^": return a ^ b;
+        case "<<": { if (b >= 64n) throw { panic: "shl_overflow" }; return (a << b) & MASK64; }
+        case ">>": { if (b >= 64n) throw { panic: "shr_overflow" }; return a >> b; }
+        default: throw { panic: `unsupported_op:${op}` };
+      }
+    }
+
+    function matchPat(pat, val, env) {
+      if (pat.includes(" | ")) return pat.split(" | ").some((p) => matchPat(p.trim(), val, env));
+      if (pat === "_") return true;
+      if (/^\d+$/.test(pat)) return typeof val === "bigint" && val === BigInt(pat);
+      if (pat === "true" || pat === "false") return val === (pat === "true");
+      if (/^[a-z_][A-Za-z0-9_]*$/.test(pat)) { env.set(pat, val); return true; }
+      return false;
+    }
+
+    function evalExpr(e, env) {
+      tick();
+      switch (e.kind) {
+        case "Literal":
+          if (e.lit === "Int") return BigInt(e.value);
+          if (e.lit === "Bool") return Boolean(e.value);
+          return null;
+        case "Var":
+          if (env.has(e.name)) return env.get(e.name);
+          if (consts.has(e.name)) return consts.get(e.name);
+          throw { panic: `unbound_var:${e.name}` };
+        case "Binary":
+          return evalBin(e.op, evalExpr(e.left, env), evalExpr(e.right, env));
+        case "Unary": {
+          const v = evalExpr(e.operand, env);
+          if (e.op === "!") return typeof v === "boolean" ? !v : (~asBig(v)) & MASK64;
+          if (e.op === "-") return (-asBig(v)) & MASK64;
+          return v;
+        }
+        case "Cast": {
+          const n = asBig(evalExpr(e.expr, env));
+          if (e.ty === "u8") return n & 0xffn;
+          if (e.ty === "u16") return n & 0xffffn;
+          if (e.ty === "u32") return n & 0xffffffffn;
+          return n & MASK64;
+        }
+        case "Call":
+          return callFn(e.callee, e.args.map((a) => evalExpr(a, env)));
+        case "If": {
+          const c = asBool(evalExpr(e.condition, env));
+          const local = new Map(env);
+          const branch = c ? e.thenBranch : e.elseBranch;
+          if (!branch) return null;
+          const res = evalBlock(branch, local);
+          return res.flow === "return" ? res.value : res.value;
+        }
+        case "Match": {
+          const val = evalExpr(e.scrutinee, env);
+          for (const arm of e.arms) {
+            const local = new Map(env);
+            if (matchPat(arm.pattern, val, local)) {
+              if (arm.guard && !asBool(evalExpr(arm.guard, local))) continue;
+              return evalBlock(arm.body, local).value;
+            }
+          }
+          throw { panic: "non_exhaustive_match" };
+        }
+        case "Block":
+          return evalBlock(e.stmts, new Map(env)).value;
+        default:
+          throw { panic: `unsupported_expr:${e.kind}` };
+      }
+    }
+
+    function evalBlock(stmts, env) {
+      let last = null;
+      for (const s of stmts) {
+        tick();
+        if (s.kind === "Let") {
+          env.set(s.name, evalExpr(s.value, env));
+        } else if (s.kind === "Assign" && s.target.kind === "Var") {
+          env.set(s.target.name, evalExpr(s.value, env));
+        } else if (s.kind === "CompoundAssign" && s.target.kind === "Var") {
+          const cur = env.get(s.target.name);
+          env.set(s.target.name, evalBin(s.op, cur, evalExpr(s.value, env)));
+        } else if (s.kind === "Return") {
+          return { flow: "return", value: s.value ? evalExpr(s.value, env) : null };
+        } else if (s.kind === "Break") {
+          return { flow: "break", value: null };
+        } else if (s.kind === "Continue") {
+          return { flow: "continue", value: null };
+        } else if (s.kind === "While") {
+          while (asBool(evalExpr(s.condition, env))) {
+            const r = evalBlock(s.body, env);
+            if (r.flow === "return") return r;
+            if (r.flow === "break") break;
+          }
+        } else if (s.kind === "For" && s.iter.kind === "Range") {
+          const start = s.iter.start ? evalExpr(s.iter.start, env) : 0n;
+          const end = s.iter.end ? evalExpr(s.iter.end, env) : start;
+          const lim = s.iter.inclusive ? end + 1n : end;
+          for (let cur = start; cur < lim; cur++) {
+            env.set(s.variable, cur);
+            const r = evalBlock(s.body, env);
+            if (r.flow === "return") return r;
+            if (r.flow === "break") break;
+          }
+        } else if (s.kind === "Loop") {
+          while (true) {
+            const r = evalBlock(s.body, env);
+            if (r.flow === "return") return r;
+            if (r.flow === "break") break;
+          }
+        } else if (s.kind === "If") {
+          const c = asBool(evalExpr(s.condition, env));
+          const br = c ? s.thenBranch : s.elseBranch;
+          if (br) {
+            const r = evalBlock(br, env);
+            if (r.flow !== "none") return r;
+          }
+        } else if (s.kind === "Match") {
+          const val = evalExpr(s.scrutinee, env);
+          for (const arm of s.arms) {
+            const local = new Map(env);
+            if (matchPat(arm.pattern, val, local)) {
+              const r = evalBlock(arm.body, local);
+              if (r.flow !== "none") return r;
+              break;
+            }
+          }
+        } else if (s.kind === "Expr") {
+          evalExpr(s.expr, env);
+        } else if (s.kind === "TailExpr") {
+          last = evalExpr(s.expr, env);
+        }
+      }
+      return { flow: "none", value: last };
+    }
+
+    function callFn(name, args) {
+      const fn = mod.functions.find((f) => f.name === name);
+      if (!fn) throw { panic: `missing_fn:${name}` };
+      const env = new Map();
+      fn.params.forEach((p, i) => env.set(p.name, args[i]));
+      const r = evalBlock(fn.body, env);
+      return r.value;
+    }
+
+    try {
+      const empty = new Map();
+      for (const c of mod.consts) {
+        try { consts.set(c.name, evalExpr(c.value, empty)); } catch (_) {}
+      }
+      const val = callFn(fnName, rawArgs.map((x) => (typeof x === "boolean" ? x : BigInt(x))));
+      return { ok: true, repr: val === null ? "()" : String(val) };
+    } catch (err) {
+      return { ok: false, repr: `PANIC(${err.panic || err.message || "err"})` };
+    }
+  }
+
+  function differentialVerify(source, options = {}) {
+    const direction = options.direction || "rust-to-rattle-plain";
+    const rattleInput = direction === "rattle-to-rust";
+    const modName = options.moduleName || "diff_mod";
+    const origMod = new Parser(source, rattleInput).parseModule(modName);
+    const compiled = compile(source, options);
+    if (!compiled.ok) {
+      return { ok: false, error: compiled.error, functionsVerified: 0, totalVectors: 0, mismatches: 0, cases: [] };
+    }
+    const targetExt = rattleInput ? ".rs" : ".rt";
+    const genFile = compiled.files.find((f) => f.path.endsWith(targetExt));
+    const targetMod = new Parser(genFile.content, !rattleInput).parseModule(modName);
+
+    const scalarTypes = new Set(["u8", "u16", "u32", "u64", "usize", "bool"]);
+    const cases = [];
+    let functionsVerified = 0;
+    let mismatches = 0;
+
+    for (const fn of origMod.functions) {
+      if (fn.receiver || fn.isUnsafe) continue;
+      if (!fn.params.every((p) => scalarTypes.has(p.ty)) || !scalarTypes.has(fn.returnType)) continue;
+      functionsVerified++;
+      const vectors =
+        fn.params.length === 0
+          ? [[]]
+          : fn.params.length === 1
+            ? [[0], [1], [7], [64], [4095], [4096], [4097]]
+            : fn.params.length === 2
+              ? [[0, 4096], [1, 4096], [4096, 4096], [4097, 4096], [17, 8], [15, 7]]
+              : [fn.params.map(() => 1)];
+      for (const vec of vectors) {
+        const a = evalFunction(origMod, fn.name, vec);
+        const b = evalFunction(targetMod, fn.name, vec);
+        const matched = a.repr === b.repr;
+        if (!matched) mismatches++;
+        cases.push({ fn: fn.name, inputs: vec, sourceOut: a.repr, targetOut: b.repr, matched });
+      }
+    }
+
+    return {
+      ok: mismatches === 0,
+      error: null,
+      functionsVerified,
+      totalVectors: cases.length,
+      mismatches,
+      cases,
+    };
   }
 
   function runStaticMutLowering(mod) {
@@ -2057,9 +2515,12 @@
 
     if (!rattleInput) {
       if (options.lowerPacked !== false) diagnostics.push(...runPackedStructLowering(module));
+      if (options.lowerUnions !== false) diagnostics.push(...runUnionLowering(module));
       if (options.lowerStaticMut !== false) diagnostics.push(...runStaticMutLowering(module));
     }
     if (options.lowerTry) diagnostics.push(...runTryOperatorLowering(module));
+    if (options.foldConsts !== false) diagnostics.push(...runConstantFolding(module));
+    if (!rattleInput && options.synthContracts) diagnostics.push(...runContractSynthesis(module));
 
     const targetKind =
       direction === "rattle-to-rust"
@@ -2075,7 +2536,6 @@
     const irErrors = validateModule(module);
     if (irErrors.length) throw new Error(`RBIR validation failed: ${irErrors.join("; ")}`);
 
-    // Reject unsupported `asm!` when targeting Rattle
     if (!rattleInput) {
       const asmUsage = module.featureUsages.find((u) => u.feature === "asm_macro");
       if (asmUsage) {
@@ -2113,18 +2573,42 @@
       const dep = module.noStd ? '"@rattle//library/core"' : '"@rattle//library/std"';
       files.push({
         path: "BUILD.bazel",
-        content: `# Generated by RattleBridge Lab v0.2.0\nload("@rattle//bazel:rules.bzl", "${rule}")\n\n${rule}(\n    name = "${modName}",\n    deps = [${dep}],\n)\n`,
+        content: `# Generated by RattleBridge Lab v0.3.0\nload("@rattle//bazel:rules.bzl", "${rule}")\n\n${rule}(\n    name = "${modName}",\n    deps = [${dep}],\n)\n`,
       });
       files.push({ path: module.isBinary ? "src/main.rt" : "src/lib.rt", content: mainCode });
       if (emitMode === "rattle-plain") {
         files.push({
           path: "specs/Lib.antt",
-          content: `-- AnTT specifications for ${modName}\nfrom RattleGenerated.Prelude use ℕ, List, length, ◌≡◌\n`,
+          content: `-- AnTT specifications for ${modName}\nfrom RattleGenerated.Prelude use ℕ, List, length, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌\n`,
         });
-        files.push({
-          path: "proofs/Lib.antt",
-          content: `from RattleGenerated.Prelude use ThisTarget\nmod proofs ⦃this_target : ThisTarget⦄ where\n\npub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n`,
-        });
+        const proofLines = [
+          `from RattleGenerated.Prelude use ThisTarget`,
+          `mod proofs ⦃this_target : ThisTarget⦄ where`,
+          ``,
+          `pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic`,
+          `use Rattle.${modName}.crate.needs as needs`,
+        ];
+        for (const f of module.functions) {
+          if (f.contracts.ensures.length) {
+            proofLines.push(`\n-- Proof obligation skeleton for \`${f.name}\`\n-- pub ${f.name} {𝓁} : needs.${f.name}-needs {𝓁}`);
+          }
+        }
+        files.push({ path: "proofs/Lib.antt", content: proofLines.join("\n") + "\n" });
+
+        const loopFns = module.functions.filter((f) => f.body.some((s) => ["While", "For", "Loop"].includes(s.kind)));
+        if (loopFns.length) {
+          const invLines = [
+            `-- Loop invariant & termination measure templates for \`${modName}\``,
+            `from RattleGenerated.Prelude use ThisTarget`,
+            `mod invariants ⦃this_target : ThisTarget⦄ where`,
+            ``,
+          ];
+          for (const lf of loopFns) {
+            invLines.push(`-- from Rattle.${modName}.crate.given use ${lf.name}-given`);
+            invLines.push(`-- abbrev pub ${lf.name} {𝓁} : ${lf.name}-given {𝓁, _}\n`);
+          }
+          files.push({ path: "proofs/Invariants.antt", content: invLines.join("\n") });
+        }
       }
     }
 
@@ -2141,10 +2625,12 @@
   }
 
   const RattleBridgeEngine = {
-    VERSION: "0.2.0",
+    VERSION: "0.3.0",
     RATTLE_CAPABILITIES,
     tokenize,
     compile,
+    evalFunction,
+    differentialVerify,
   };
 
   if (typeof module !== "undefined" && module.exports) {
