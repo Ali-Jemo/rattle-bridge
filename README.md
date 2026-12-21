@@ -1,4 +1,4 @@
-# RattleBridge (`rbridge`) v1.0.0
+# RattleBridge (`rbridge`) v1.1.0
 
 **Unified Bidirectional Language Infrastructure & Formal Verification Engine between Rust (`#![no_std]` / OS Kernels) and Anthropic's Rattle (`anthropics/rattle`).**
 
@@ -6,12 +6,12 @@ RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure wi
 
 1. **Direction A — Rust (Cargo) ──▶ Native Rattle (Bazel `.rt` + Authentic AnTT):** Translates real `#![no_std]` Rust OS kernel modules (including const-generic arrays `[T; N]`, `unsafe { ... }` blocks, raw pointers, tuple structs, `type` aliases, `extern "C" fn`, `if let`/`while let`, `for &x`, turbofish `::<T>`, `#[repr(C, packed)]`, `union`, `static mut`, `#[repr(C)]` enums, `include_bytes!`, and `?`) into native Anthropic Rattle crates (`BUILD.bazel`, `MODULE.bazel`, `.rt` files, `specs/Lib.antt`, `proofs/Lib.antt` using authentic `record { returns = λ known. grind_qf }` AnTT syntax, and `proofs/Invariants.antt`) with deep semantic lowering, generic monomorphization, constant folding, and automatic Rattle contract synthesis.
 2. **Direction B — Verified Rattle (`.rt`) ──▶ Pure `#![no_std]` Rust (Ring-0 Kernel Ready):** Erases `ghost` invariants, `impl Model`, `prove!`, and AnTT contracts into auditable doc-comments (`@rattle_requires`, `@rattle_ensures`, `@rattle_invariant`), emitting zero-warning `#![no_std]` Rust that `rustc` compiles directly into bare-metal targets (`x86_64-unknown-none`).
-3. **Formal Abstract-Interpretation Prover (`rbridge prove` / `rb_prove` WASM):** Runs a zero-dependency **Relational Reduced Product (`IntervalU × IntervalS × TNum × RelationalOrder`)** with Linux-eBPF-grade tristate bitmask tracking (`TNum`), delayed widening ($k=2$) with OS-kernel thresholds, 2-pass narrowing, and path-sensitive guard refinement to statically discharge safety obligations (`NoAddOverflow`, `NoSubUnderflow`, `NoMulOverflow`, `DivByZero`, `ShiftInBounds`, `ArrayBounds`, `Alignment`), synthesize tight `ensures` postconditions, and emit deterministic **SHA-256 Verification Certificates**.
+3. **Formal Abstract-Interpretation Prover (`rbridge prove` / `rb_prove` WASM):** Runs a zero-dependency **Relational Reduced Product (`IntervalU × IntervalS × TNum × RelationalOrder`)** with Linux-eBPF-grade tristate bitmask tracking (`TNum`), delayed widening ($k=2$) with OS-kernel thresholds, 2-pass narrowing, and path-sensitive guard refinement to statically discharge safety obligations (`NoAddOverflow`, `NoSubUnderflow`, `NoMulOverflow`, `DivByZero`, `ShiftInBounds`, `ArrayBounds`, `Alignment`), synthesize tight `ensures` postconditions, perform **context-sensitive interprocedural alignment propagation** across function calls, seed domains from `requires` preconditions, synthesize **loop invariants & termination measures** directly into `proofs/Invariants.antt`, select optimal AnTT tactics (`simp` / `grind_qf` / `omega`), and emit deterministic **SHA-256 Verification Certificates**.
 4. **Branch-Guided Adversarial Differential Verifier (`rbridge verify`):** Combines boundary test vectors with adversarial inputs harvested from `rb-analysis` symbolic path environments, evaluating original and translated RBIR side-by-side to verify **0 semantic mismatches (`Output A == Output B`)**.
 
 ---
 
-## Workspace Crates (`v1.0.0` — 13 Crates, 0 External Dependencies)
+## Workspace Crates (`v1.1.0` — 13 Crates, 0 External Dependencies)
 
 | Crate / Folder | Responsibility |
 |---|---|
@@ -28,7 +28,7 @@ RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure wi
 | `crates/rattle-core-rs` | Zero-cost `#![no_std]` Rust runtime (`Slot<T>`, `Seen<T>`, `MaybeNan<T>`, `Simd<T, N>`) |
 | `crates/rb-cli` | `rbridge` CLI (`prove`, `verify`, `convert`, `convert-project`, `inspect`, `audit`, `init`, `cache-stats`) |
 | `crates/rb-wasm` | Zero-dependency `wasm32-unknown-unknown` C-ABI engine exposing the real Rust compiler, prover (`rb_prove`), and verifier to browsers and Node.js (`lab/rattle_bridge.wasm`) |
-| `lab/` | Interactive Browser Compiler Lab (`index.html`, `wasm_bridge.js`, `rattle_bridge.wasm`, 8-test `test_wasm.js`, 24-test `test_suite.js`, GitHub Pages workflow) |
+| `lab/` | Interactive Browser Compiler Lab (`index.html`, `wasm_bridge.js`, `rattle_bridge.wasm`, 9-test `test_wasm.js`, 24-test `test_suite.js`, GitHub Pages workflow) |
 | `compatibility/rrcl` | Native Rattle Rust Compatibility Library (`BUILD.bazel` + `src/lib.rt`) |
 
 ---
@@ -39,7 +39,7 @@ RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure wi
 # Run all 13-crate Rust unit & E2E tests (zero warnings)
 cargo test --workspace --all-targets
 
-# Run the Real Rust WebAssembly test suite (8/8) & Interactive Lab suite (24/24)
+# Run the Real Rust WebAssembly test suite (9/9) & Interactive Lab suite (24/24)
 node lab/test_wasm.js
 node lab/test_suite.js
 
@@ -71,7 +71,7 @@ cargo run --bin rbridge -- convert examples/verified-math/src/lib.rt --to rust -
 - **13-crate zero-dependency Rust workspace (`cargo test --workspace --all-targets`):** Compiles with zero warnings on stable Rust (`1.100+`).
 - **Relational Reduced-Product Prover (`crates/rb-analysis`):** Statically discharges guarded underflow (`saturating_sub_u64`), proves page alignment (`TNum` low-12-bit zeroes), synthesizes tight return bounds (`result ≤ 2`), harvests branch-guided adversarial vectors, and produces NIST-validated SHA-256 verification certificates.
 - **Direction B (`Rattle .rt -> #![no_std] Rust`) bare-metal compilation:** Emitted Rust compiles directly with `rustc --target x86_64-unknown-none -D warnings` (zero warnings) alongside the `#![no_std]` `rattle-core-rs` crate.
-- **Unified Rust WebAssembly Engine (`crates/rb-wasm`):** Compiles to `wasm32-unknown-unknown` (`lab/rattle_bridge.wasm`) and passes all 8/8 Node.js WASM E2E tests (`node lab/test_wasm.js`).
+- **Unified Rust WebAssembly Engine (`crates/rb-wasm`):** Compiles to `wasm32-unknown-unknown` (`lab/rattle_bridge.wasm`) and passes all 9/9 Node.js WASM E2E tests (`node lab/test_wasm.js`).
 - **Bidirectional Differential Verifier (`rb-verifier`):** Verifies scalar functions, `struct`s, fixed-size arrays, tuples, and `impl` methods (`0 mismatches` across all repo examples).
 
 ### Current Scope & Limitations

@@ -1,4 +1,4 @@
-//! Zero-Dependency WebAssembly Engine (`rb-wasm`) v1.0.0
+//! Zero-Dependency WebAssembly Engine (`rb-wasm`) v1.1.0
 //!
 //! Exposes the real Rust RattleBridge compiler & differential verifier directly
 //! to browsers and Node.js via a minimal C-ABI linear-memory interface (no `wasm-bindgen`
@@ -20,7 +20,7 @@ use rb_verifier::{differential_verify_rattle_to_rust, differential_verify_rust_t
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 
-const RB_WASM_VERSION: &str = "1.0.0";
+const RB_WASM_VERSION: &str = "1.1.0";
 
 thread_local! {
     static LAST_RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };

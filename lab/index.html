@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RattleBridge Lab v1.0.0 — Interactive Rust ↔ Anthropic Rattle Compiler & Differential Verifier</title>
+  <title>RattleBridge Lab v1.1.0 — Interactive Rust ↔ Anthropic Rattle Compiler & Differential Verifier</title>
   <style>
     :root {
       --bg: #0b0f14;
@@ -165,7 +165,7 @@
   <header>
     <div class="brand">
       <span>RattleBridge Lab</span>
-      <span class="badge" id="engineBadge">rbridge v1.0.0 · RBIR + Verifier</span>
+      <span class="badge" id="engineBadge">rbridge v1.1.0 · RBIR + Verifier</span>
     </div>
     <div class="controls">
       <select id="presetSelect" title="Load example preset">
@@ -181,6 +181,7 @@
         <option value="rust-to-rattle-dialect">Rust ──▶ Rattle (#![dialect(Rust)])</option>
         <option value="rattle-to-rust">Rattle (.rt) ──▶ Pure #![no_std] Rust (Ring-0)</option>
       </select>
+      <button id="proveBtn" class="success">⚡ Formal Prove (SHA-256)</button>
       <button id="verifyBtn" class="success">Differential Verify</button>
       <button id="runTestsBtn" class="success">Run 19 Browser Tests</button>
       <button id="compileBtn" class="primary">Compile</button>
@@ -632,6 +633,19 @@ pub unsafe fn halt_cpu() {
     });
     document.getElementById("compileBtn").onclick = runCompile;
     document.getElementById("verifyBtn").onclick = () => { runCompile(); switchTab("diff"); };
+    document.getElementById("proveBtn").onclick = () => {
+      if (window.__RB_WASM && window.__RB_WASM.prove) {
+        const isRt = directionSelect.value === "rattle_to_rust";
+        const res = window.__RB_WASM.prove(sourceEditor.value, isRt);
+        const pane = document.getElementById("diffPane") || document.getElementById("outputPane");
+        if (pane) {
+          pane.textContent = res.ok ? res.summary : ("Prover Error: " + res.error);
+        }
+        switchTab("diff");
+      } else {
+        runCompile(); switchTab("diff");
+      }
+    };
     document.getElementById("runTestsBtn").onclick = () => {
       lastTestRun = window.RattleBridgeTests.runAllTests(null);
       switchTab("tests");

@@ -33,6 +33,7 @@ jobs:
           cargo run --bin rbridge -- prove examples/capability-kernel/src/lib.rs
           cargo run --bin rbridge -- prove examples/ziqa-kernel-patterns/src/lib.rs
           cargo run --bin rbridge -- prove examples/mmio-driver/src/lib.rs
+          cargo run --bin rbridge -- prove examples/verified-page-table/src/lib.rs
           cargo run --bin rbridge -- prove examples/verified-math/src/lib.rt --json
 
       - name: Smoke-test rbridge Bidirectional Differential Execution Verification (`rbridge verify`)
@@ -41,6 +42,7 @@ jobs:
           cargo run --bin rbridge -- verify examples/capability-kernel/src/lib.rs
           cargo run --bin rbridge -- verify examples/ziqa-kernel-patterns/src/lib.rs
           cargo run --bin rbridge -- verify examples/verified-math/src/lib.rt
+          cargo run --bin rbridge -- verify examples/verified-page-table/src/lib.rs
 
       - name: Smoke-test rbridge audit, lowering, contract synthesis & authentic AnTT proof emission
         run: |
@@ -75,7 +77,7 @@ jobs:
           cargo run --bin rbridge -- convert examples/kernel-allocator/src/lib.rs --to rattle --cache /tmp/rb-cache --out /tmp/out-cached-2
           cargo run --bin rbridge -- cache-stats /tmp/rb-cache
 
-      - name: Build rb-wasm (wasm32-unknown-unknown) & run Node.js WASM verification suite (8/8)
+      - name: Build rb-wasm (wasm32-unknown-unknown) & run Node.js WASM verification suite (9/9)
         run: |
           cargo build -p rb-wasm --target wasm32-unknown-unknown --release
           cp target/wasm32-unknown-unknown/release/rb_wasm.wasm lab/rattle_bridge.wasm

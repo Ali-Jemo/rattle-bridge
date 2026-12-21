@@ -22,8 +22,8 @@ async function main() {
     console.log(`[PASS] ${name} (${Date.now() - t0}ms)`);
   }
 
-  check("01. WASM version is 1.0.0", () => {
-    assert.strictEqual(rb.version(), "1.0.0");
+  check("01. WASM version is 1.1.0", () => {
+    assert.strictEqual(rb.version(), "1.1.0");
   });
 
   check("02. WASM Rust -> Rattle (ZiqaKernel patterns + TypeResolution + Monomorphization + PackedStruct)", () => {
@@ -110,7 +110,7 @@ pub fn read_slot(table: [u64; 16], idx: usize, shift: u64) -> u64 {
     assert(rt.includes("reg ≢ null"), `expected raw pointer nonnull contract in:\n${rt}`);
     assert(rt.includes("shift < 64"), `expected shift < 64 contract in:\n${rt}`);
     assert(proofs.includes("= record {"), "expected authentic AnTT record proof definition");
-    assert(proofs.includes("returns = λ known. grind_qf"), "expected authentic AnTT grind_qf tactic");
+    assert(proofs.includes("returns = λ known. grind_qf") || proofs.includes("returns = λ known. omega"), "expected authentic AnTT tactic");
     assert(!proofs.includes(":="), "AnTT must not emit invalid := syntax");
   });
 
@@ -144,7 +144,31 @@ pub fn classify(x: u64) -> u64 {
     assert(clsFn && clsFn.ensures.some((e) => e.includes("result ≤ 2") || e.includes("result <= 2")), `expected result <= 2 in ${JSON.stringify(clsFn)}`);
   });
 
-  console.log(`\nRattleBridge WASM Suite v1.0.0: ${passed}/8 PASSED`);
+  check("09. WASM v1.1.0 Interprocedural TNum Alignment + Loop Invariant Synthesis (verified-page-table)", () => {
+    const ptSrc = fs.readFileSync(
+      path.join(__dirname, "../examples/verified-page-table/src/lib.rs"),
+      "utf8"
+    );
+    const proof = rb.prove(ptSrc, false);
+    assert.strictEqual(proof.ok, true, proof.error);
+    assert.strictEqual(proof.certificate.sha256.length, 64);
+    assert.strictEqual(proof.certificate.discharged, 2);
+    assert.strictEqual(proof.certificate.unproven, 0);
+    const hdr = proof.certificate.functions.find((f) => f.name === "frame_header_addr");
+    assert(hdr && hdr.ensures.some((e) => e.includes("(result & 7) ≡ 0")), `expected interprocedural alignment in ${JSON.stringify(hdr)}`);
+    const pml4 = proof.certificate.functions.find((f) => f.name === "pml4_index");
+    assert(pml4 && pml4.ensures.some((e) => e.includes("result <= 511")), `expected result <= 511 in ${JSON.stringify(pml4)}`);
+    const cnt = proof.certificate.functions.find((f) => f.name === "count_mapped_pages");
+    assert(cnt && cnt.loop_invariants.length === 1 && cnt.loop_invariants[0].measure === "64 - now.i", `expected synthesized loop invariant in ${JSON.stringify(cnt)}`);
+
+    const conv = rb.convertRustToRattle(ptSrc);
+    assert.strictEqual(conv.ok, true, conv.error);
+    const invFile = conv.files.find((f) => f.path === "proofs/Invariants.antt");
+    assert(invFile && invFile.content.includes("loop-i = λ now. 0 ≤ now.i ∧ now.i ≤ 64;"), "expected synthesized Invariants.antt");
+    assert(invFile.content.includes("loop-i-measure = λ now. 64 - now.i;"), "expected synthesized termination measure");
+  });
+
+  console.log(`\nRattleBridge WASM Suite v1.1.0: ${passed}/9 PASSED`);
 }
 
 main().catch((err) => {

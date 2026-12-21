@@ -797,12 +797,21 @@ pub struct ProofObligation {
     pub status: ProofStatus,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopInvariantSynthesis {
+    pub induction_var: String,
+    pub invariant_clause: String,
+    pub measure_expr: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct FunctionAnalysis {
     pub name: String,
     pub return_val: AbsVal,
     pub obligations: Vec<ProofObligation>,
     pub synthesized_ensures: Vec<String>,
+    pub loop_invariants: Vec<LoopInvariantSynthesis>,
+    pub recommended_tactic: String,
     pub paths_explored: usize,
     pub adversarial_vectors: Vec<Vec<u64>>,
 }
@@ -926,7 +935,9 @@ fn collect_literals_stmts(stmts: &[Stmt], out: &mut Vec<u128>) {
     }
 }
 
-struct Analyzer {
+struct Analyzer<'a> {
+    module: &'a Module,
+    call_depth: usize,
     consts: HashMap<String, AbsVal>,
     array_lens: HashMap<String, usize>,
     thresholds: Vec<u128>,
@@ -936,10 +947,12 @@ struct Analyzer {
     param_names: Vec<String>,
     harvested_envs: Vec<AbsEnv>,
     rel_ge: Vec<(String, String)>,
+    loop_invariants: Vec<LoopInvariantSynthesis>,
+    has_bitops: bool,
 }
 
-impl Analyzer {
-    fn new(module: &Module, func: &Function) -> Self {
+impl<'a> Analyzer<'a> {
+    fn new(module: &'a Module, func: &Function, call_depth: usize) -> Self {
         let mut thresholds: Vec<u128> = KERNEL_THRESHOLDS.to_vec();
         collect_literals_stmts(&func.body, &mut thresholds);
         let mut array_lens = HashMap::new();
@@ -973,6 +986,8 @@ impl Analyzer {
         }
 
         Self {
+            module,
+            call_depth,
             consts,
             array_lens,
             thresholds,
@@ -982,6 +997,8 @@ impl Analyzer {
             param_names: func.parameters.iter().map(|p| p.name.clone()).collect(),
             harvested_envs: Vec::new(),
             rel_ge: Vec::new(),
+            loop_invariants: Vec::new(),
+            has_bitops: false,
         }
     }
 
@@ -1317,11 +1334,11 @@ impl Analyzer {
                     BinaryOperator::Multiply => l.abs_mul(r),
                     BinaryOperator::Divide => l.abs_div(r),
                     BinaryOperator::Remainder => l.abs_rem(r),
-                    BinaryOperator::BitAnd => l.abs_bitand(r),
-                    BinaryOperator::BitOr => l.abs_bitor(r),
-                    BinaryOperator::BitXor => l.abs_bitxor(r),
-                    BinaryOperator::ShiftLeft => l.abs_shl(r),
-                    BinaryOperator::ShiftRight => l.abs_shr(r),
+                    BinaryOperator::BitAnd => { self.has_bitops = true; l.abs_bitand(r) }
+                    BinaryOperator::BitOr => { self.has_bitops = true; l.abs_bitor(r) }
+                    BinaryOperator::BitXor => { self.has_bitops = true; l.abs_bitxor(r) }
+                    BinaryOperator::ShiftLeft => { self.has_bitops = true; l.abs_shl(r) }
+                    BinaryOperator::ShiftRight => { self.has_bitops = true; l.abs_shr(r) }
                     _ => AbsVal::range_u(BitWidth::W8, 0, 1),
                 }
             }
@@ -1384,6 +1401,43 @@ impl Analyzer {
                     res = res.join(av);
                 }
                 res
+            }
+            Expr::Call { callee, args, .. } => {
+                let arg_vals: Vec<AbsVal> = args.iter().map(|a| self.eval_expr(a, env)).collect();
+                if self.call_depth < 3 {
+                    if let Some(target_fn) = self.module.functions.iter().find(|f| f.name == *callee) {
+                        let mut sub = Analyzer::new(self.module, target_fn, self.call_depth + 1);
+                        let mut sub_env: AbsEnv = HashMap::new();
+                        for (i, p) in target_fn.parameters.iter().enumerate() {
+                            let v = arg_vals
+                                .get(i)
+                                .copied()
+                                .unwrap_or_else(|| AbsVal::top(BitWidth::from_type(&p.ty).unwrap_or(BitWidth::W64)));
+                            sub_env.insert(p.name.clone(), v);
+                        }
+                        seed_requires_into_env(target_fn, &mut sub_env, &mut sub.rel_ge);
+                        let tail = sub.analyze_block(&target_fn.body, &mut sub_env);
+                        let mut ret = tail;
+                        for r in &sub.returns {
+                            ret = ret.join(*r);
+                        }
+                        if sub.has_bitops {
+                            self.has_bitops = true;
+                        }
+                        return ret;
+                    }
+                }
+                AbsVal::top(BitWidth::W64)
+            }
+            Expr::MethodCall { receiver, method, args } => {
+                let rv = self.eval_expr(receiver, env);
+                let av = args.first().map(|a| self.eval_expr(a, env)).unwrap_or(AbsVal::top(rv.width()));
+                match method.as_str() {
+                    "wrapping_add" | "saturating_add" => rv.abs_add(av),
+                    "wrapping_sub" | "saturating_sub" => rv.abs_sub(av),
+                    "wrapping_mul" | "saturating_mul" => rv.abs_mul(av),
+                    _ => AbsVal::top(BitWidth::W64),
+                }
             }
             Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
                 let mut local = env.clone();
@@ -1478,10 +1532,12 @@ impl Analyzer {
                     }
                 }
                 Stmt::While { condition, body } => {
-                    // Delayed widening (k=2) + 2-pass narrowing fixpoint!
+                    // Delayed widening (k=2) + 2-pass narrowing fixpoint (soundness-guaranteed)!
                     let mut header = env.clone();
-                    for iter in 0..8 {
+                    let mut converged = false;
+                    for iter in 0..32 {
                         let Some(mut body_env) = self.refine_guard(condition, true, &header) else {
+                            converged = true;
                             break;
                         };
                         let _ = self.analyze_block(body, &mut body_env);
@@ -1491,9 +1547,15 @@ impl Analyzer {
                             widen_env(&header, &body_env, &self.thresholds)
                         };
                         if next == header {
+                            converged = true;
                             break;
                         }
                         header = next;
+                    }
+                    if !converged {
+                        for v in header.values_mut() {
+                            *v = AbsVal::top(v.width());
+                        }
                     }
                     // Narrowing pass (2 iterations)
                     for _ in 0..2 {
@@ -1507,10 +1569,55 @@ impl Analyzer {
                         }
                         header = narrowed;
                     }
+                    if let Expr::Binary { op, left, right, .. } = condition {
+                        if let Expr::Var(vname) = left.as_ref() {
+                            if let Some(AbsVal::Live { u, .. }) = header.get(vname) {
+                                let bound_str = match right.as_ref() {
+                                    Expr::Literal(Literal::Unsigned(n)) => n.to_string(),
+                                    Expr::Literal(Literal::Int(n)) => n.to_string(),
+                                    Expr::Var(b) => format!("now.{b}"),
+                                    _ => u.hi.to_string(),
+                                };
+                                let measure = match op {
+                                    BinaryOperator::Less | BinaryOperator::LessEqual => {
+                                        format!("{bound_str} - now.{vname}")
+                                    }
+                                    BinaryOperator::Greater | BinaryOperator::GreaterEqual | BinaryOperator::NotEqual => {
+                                        format!("now.{vname}")
+                                    }
+                                    _ => format!("now.{vname}"),
+                                };
+                                self.loop_invariants.push(LoopInvariantSynthesis {
+                                    induction_var: vname.clone(),
+                                    invariant_clause: format!("{} ≤ now.{vname} ∧ now.{vname} ≤ {}", u.lo, u.hi),
+                                    measure_expr: measure,
+                                });
+                            }
+                        }
+                    }
                     if let Some(exit_env) = self.refine_guard(condition, false, &header) {
                         *env = exit_env;
                     } else {
                         *env = header;
+                    }
+                }
+                Stmt::For { var, iter, body } => {
+                    if let Expr::Range { start, end, inclusive } = iter {
+                        let sv = start.as_ref().map(|e| self.eval_expr(e, env)).unwrap_or(AbsVal::constant(BitWidth::W64, 0));
+                        let ev = end.as_ref().map(|e| self.eval_expr(e, env)).unwrap_or(AbsVal::top(BitWidth::W64));
+                        if let (AbsVal::Live { u: su, .. }, AbsVal::Live { u: eu, .. }) = (sv, ev) {
+                            let hi = if *inclusive { eu.hi } else { eu.hi.saturating_sub(1) };
+                            let mut body_env = env.clone();
+                            body_env.insert(var.clone(), AbsVal::range_u(BitWidth::W64, su.lo, hi.max(su.lo)));
+                            let _ = self.analyze_block(body, &mut body_env);
+                            *env = join_env(env, &body_env);
+                            let bound_hi = eu.hi;
+                            self.loop_invariants.push(LoopInvariantSynthesis {
+                                induction_var: var.clone(),
+                                invariant_clause: format!("{} ≤ now.{var} ∧ now.{var} ≤ {}", su.lo, bound_hi),
+                                measure_expr: format!("{bound_hi} - now.{var}"),
+                            });
+                        }
                     }
                 }
                 Stmt::Match { scrutinee, arms } => {
@@ -1599,8 +1706,85 @@ impl Analyzer {
     }
 }
 
+fn parse_u128_lit(tok: &str) -> Option<u128> {
+    let raw = tok.trim();
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u128::from_str_radix(&hex.replace('_', ""), 16).ok()
+    } else {
+        let clean = raw.trim_end_matches(|c: char| matches!(c, 'u' | 'i' | 's' | 'z' | 'e' | '6' | '4' | '3' | '2' | '1' | '8'));
+        raw.replace('_', "").parse::<u128>().ok().or_else(|| clean.replace('_', "").parse::<u128>().ok())
+    }
+}
+
+fn seed_requires_into_env(func: &Function, env: &mut AbsEnv, rel_ge: &mut Vec<(String, String)>) {
+    for clause in &func.contracts.requires {
+        let expr = clause.expression.trim();
+        if let Some((lhs_raw, rhs_raw)) = expr.split_once("==").or_else(|| expr.split_once('≡')) {
+            let lhs_clean = lhs_raw.trim().trim_start_matches('(').trim_end_matches(')').trim();
+            if let Some((vname, mask_str)) = lhs_clean.split_once('&') {
+                let v = vname.trim();
+                if let (Some(mask), Some(val)) = (parse_u128_lit(mask_str), parse_u128_lit(rhs_raw)) {
+                    if let Some(cur) = env.get(v).copied() {
+                        if let AbsVal::Live { width, u, s, t } = cur {
+                            let masked_t = TNum {
+                                value: val & mask & width.mask(),
+                                mask: (!mask) & width.mask(),
+                            };
+                            if let Some(nt) = t.meet(masked_t, width) {
+                                env.insert(v.to_string(), AbsVal::Live { width, u, s, t: nt }.reduce());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        let ops = [
+            ("<=", "<="), ("≤", "<="),
+            (">=", ">="), ("≥", ">="),
+            ("!=", "!="), ("≢", "!="),
+            ("==", "=="), ("≡", "=="),
+            ("<", "<"), (">", ">"),
+        ];
+        for (sym, norm) in ops {
+            if let Some((lraw, rraw)) = expr.split_once(sym) {
+                let l = lraw.trim();
+                let r = rraw.trim();
+                if let Some(n) = parse_u128_lit(r) {
+                    if let Some(cur) = env.get(l).copied() {
+                        let w = cur.width();
+                        let refined = match norm {
+                            "<" if n > 0 => cur.meet(AbsVal::range_u(w, 0, n - 1)),
+                            "<=" => cur.meet(AbsVal::range_u(w, 0, n)),
+                            ">" if n < w.mask() => cur.meet(AbsVal::range_u(w, n + 1, w.mask())),
+                            ">=" => cur.meet(AbsVal::range_u(w, n, w.mask())),
+                            "!=" if n == 0 => cur.meet(AbsVal::range_u(w, 1, w.mask())),
+                            "==" => cur.meet(AbsVal::constant(w, n)),
+                            _ => cur,
+                        };
+                        if !refined.is_bottom() {
+                            env.insert(l.to_string(), refined);
+                        }
+                    }
+                } else if env.contains_key(l) && env.contains_key(r) {
+                    match norm {
+                        ">=" | ">" => rel_ge.push((l.to_string(), r.to_string())),
+                        "<=" | "<" => rel_ge.push((r.to_string(), l.to_string())),
+                        "==" => {
+                            rel_ge.push((l.to_string(), r.to_string()));
+                            rel_ge.push((r.to_string(), l.to_string()));
+                        }
+                        _ => {}
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
 pub fn analyze_function(module: &Module, func: &Function) -> FunctionAnalysis {
-    let mut analyzer = Analyzer::new(module, func);
+    let mut analyzer = Analyzer::new(module, func, 0);
     let mut entry: AbsEnv = HashMap::new();
     for p in &func.parameters {
         let w = BitWidth::from_type(&p.ty).unwrap_or(BitWidth::W64);
@@ -1611,6 +1795,7 @@ pub fn analyze_function(module: &Module, func: &Function) -> FunctionAnalysis {
         };
         entry.insert(p.name.clone(), init);
     }
+    seed_requires_into_env(func, &mut entry, &mut analyzer.rel_ge);
 
     let tail_val = analyzer.analyze_block(&func.body, &mut entry);
     analyzer.harvested_envs.push(entry);
@@ -1639,11 +1824,21 @@ pub fn analyze_function(module: &Module, func: &Function) -> FunctionAnalysis {
 
     let adversarial_vectors = analyzer.harvest_adversarial_vectors();
 
+    let recommended_tactic = if matches!(ret_val, AbsVal::Live { u, .. } if u.lo == u.hi) {
+        "simp".to_string()
+    } else if analyzer.has_bitops {
+        "grind_qf".to_string()
+    } else {
+        "omega".to_string()
+    };
+
     FunctionAnalysis {
         name: func.name.clone(),
         return_val: ret_val,
         obligations: analyzer.obligations,
         synthesized_ensures,
+        loop_invariants: analyzer.loop_invariants,
+        recommended_tactic,
         paths_explored: analyzer.paths_explored,
         adversarial_vectors,
     }
@@ -1773,7 +1968,7 @@ impl VerificationCertificate {
     pub fn format_summary(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
-            "RattleBridge Formal Analysis Certificate (v1.0.0) — `{}`\n",
+            "RattleBridge Formal Analysis Certificate (v1.1.0) — `{}`\n",
             self.module_name
         ));
         out.push_str("════════════════════════════════════════════════════════\n");
@@ -1793,10 +1988,17 @@ impl VerificationCertificate {
                     u.lo, u.hi, t.value, t.mask
                 ));
             }
+            out.push_str(&format!("    recommended AnTT tactic: {}\n", f.recommended_tactic));
             if !f.synthesized_ensures.is_empty() {
                 out.push_str(&format!(
                     "    synthesized ensures: {}\n",
                     f.synthesized_ensures.join(" ∧ ")
+                ));
+            }
+            for li in &f.loop_invariants {
+                out.push_str(&format!(
+                    "    loop invariant ({}): {}  [measure: {}]\n",
+                    li.induction_var, li.invariant_clause, li.measure_expr
                 ));
             }
             for ob in &f.obligations {
@@ -1825,13 +2027,27 @@ impl VerificationCertificate {
                     .iter()
                     .map(|e| format!("\"{}\"", esc(e)))
                     .collect();
+                let invs: Vec<String> = f
+                    .loop_invariants
+                    .iter()
+                    .map(|li| {
+                        format!(
+                            "{{\"var\":\"{}\",\"invariant\":\"{}\",\"measure\":\"{}\"}}",
+                            esc(&li.induction_var),
+                            esc(&li.invariant_clause),
+                            esc(&li.measure_expr)
+                        )
+                    })
+                    .collect();
                 format!(
-                    "{{\"name\":\"{}\",\"paths\":{},\"discharged\":{},\"unproven\":{},\"ensures\":[{}]}}",
+                    "{{\"name\":\"{}\",\"tactic\":\"{}\",\"paths\":{},\"discharged\":{},\"unproven\":{},\"ensures\":[{}],\"loop_invariants\":[{}]}}",
                     esc(&f.name),
+                    esc(&f.recommended_tactic),
                     f.paths_explored,
                     f.discharged_count(),
                     f.unproven_count(),
-                    ens.join(",")
+                    ens.join(","),
+                    invs.join(",")
                 )
             })
             .collect();
@@ -1968,5 +2184,153 @@ mod tests {
             "expected tight postcondition `result <= 2`, got {:?}",
             cert.functions[0].synthesized_ensures
         );
+    }
+
+    #[test]
+    fn precondition_seeding_discharges_shift_and_div_obligations() {
+        let mut contracts = FunctionContracts::default();
+        contracts.requires.push(rb_ir::ContractClause {
+            name: Some("shift_ok".to_string()),
+            expression: "s < 64".to_string(),
+        });
+        contracts.requires.push(rb_ir::ContractClause {
+            name: Some("div_ok".to_string()),
+            expression: "d ≢ 0".to_string(),
+        });
+        let f = Function {
+            id: FunctionId(0),
+            visibility: Visibility::Public,
+            name: "shift_and_div".to_string(),
+            generics: vec![],
+            receiver: ReceiverKind::None,
+            is_unsafe: false,
+            is_const: false,
+            is_extern_c: false,
+            parameters: vec![
+                Parameter { id: ValueId(0), name: "x".to_string(), mutable: false, ty: Type::u64() },
+                Parameter { id: ValueId(1), name: "s".to_string(), mutable: false, ty: Type::u64() },
+                Parameter { id: ValueId(2), name: "d".to_string(), mutable: false, ty: Type::u64() },
+            ],
+            return_type: Type::u64(),
+            contracts,
+            body: vec![Stmt::TailExpr(Expr::Binary {
+                op: BinaryOperator::Divide,
+                left: Box::new(Expr::Binary {
+                    op: BinaryOperator::ShiftRight,
+                    left: Box::new(Expr::Var("x".to_string())),
+                    right: Box::new(Expr::Var("s".to_string())),
+                    overflow: OverflowBehavior::Panic,
+                }),
+                right: Box::new(Expr::Var("d".to_string())),
+                overflow: OverflowBehavior::Panic,
+            })],
+            low_ir: None,
+        };
+        let mut module = Module { name: "precond_test".to_string(), ..Default::default() };
+        module.functions.push(f);
+        let cert = analyze_module(&module);
+        assert_eq!(cert.discharged_obligations, 2);
+        assert_eq!(cert.unproven_obligations, 0);
+    }
+
+    #[test]
+    fn interprocedural_tnum_propagates_alignment_across_calls() {
+        let align_fn = Function {
+            id: FunctionId(0),
+            visibility: Visibility::Public,
+            name: "page_align_down".to_string(),
+            generics: vec![],
+            receiver: ReceiverKind::None,
+            is_unsafe: false,
+            is_const: false,
+            is_extern_c: false,
+            parameters: vec![Parameter { id: ValueId(0), name: "addr".to_string(), mutable: false, ty: Type::u64() }],
+            return_type: Type::u64(),
+            contracts: FunctionContracts::default(),
+            body: vec![Stmt::TailExpr(Expr::Binary {
+                op: BinaryOperator::BitAnd,
+                left: Box::new(Expr::Var("addr".to_string())),
+                right: Box::new(Expr::Literal(Literal::Unsigned(0xFFFFFFFFFFFFF000))),
+                overflow: OverflowBehavior::Wrapping,
+            })],
+            low_ir: None,
+        };
+        let caller_fn = Function {
+            id: FunctionId(1),
+            visibility: Visibility::Public,
+            name: "frame_header_addr".to_string(),
+            generics: vec![],
+            receiver: ReceiverKind::None,
+            is_unsafe: false,
+            is_const: false,
+            is_extern_c: false,
+            parameters: vec![Parameter { id: ValueId(0), name: "raw".to_string(), mutable: false, ty: Type::u64() }],
+            return_type: Type::u64(),
+            contracts: FunctionContracts::default(),
+            body: vec![Stmt::TailExpr(Expr::Binary {
+                op: BinaryOperator::Add,
+                left: Box::new(Expr::Call {
+                    callee: "page_align_down".to_string(),
+                    type_args: vec![],
+                    args: vec![Expr::Var("raw".to_string())],
+                }),
+                right: Box::new(Expr::Literal(Literal::Unsigned(8))),
+                overflow: OverflowBehavior::Wrapping,
+            })],
+            low_ir: None,
+        };
+        let mut module = Module { name: "interproc_test".to_string(), ..Default::default() };
+        module.functions.push(align_fn);
+        module.functions.push(caller_fn);
+        let cert = analyze_module(&module);
+        let caller = cert.functions.iter().find(|f| f.name == "frame_header_addr").unwrap();
+        assert!(
+            caller.synthesized_ensures.iter().any(|e| e == "(result & 7) ≡ 0"),
+            "expected interprocedural 8-byte alignment, got {:?}",
+            caller.synthesized_ensures
+        );
+    }
+
+    #[test]
+    fn synthesizes_loop_invariant_and_termination_measure() {
+        let loop_fn = Function {
+            id: FunctionId(0),
+            visibility: Visibility::Public,
+            name: "count_64".to_string(),
+            generics: vec![],
+            receiver: ReceiverKind::None,
+            is_unsafe: false,
+            is_const: false,
+            is_extern_c: false,
+            parameters: vec![],
+            return_type: Type::u64(),
+            contracts: FunctionContracts::default(),
+            body: vec![
+                Stmt::Let { name: "i".to_string(), mutable: true, ty: Some(Type::u64()), value: Expr::Literal(Literal::Unsigned(0)) },
+                Stmt::While {
+                    condition: Expr::Binary {
+                        op: BinaryOperator::Less,
+                        left: Box::new(Expr::Var("i".to_string())),
+                        right: Box::new(Expr::Literal(Literal::Unsigned(64))),
+                        overflow: OverflowBehavior::Panic,
+                    },
+                    body: vec![Stmt::CompoundAssign {
+                        target: Expr::Var("i".to_string()),
+                        op: BinaryOperator::Add,
+                        value: Expr::Literal(Literal::Unsigned(1)),
+                        overflow: OverflowBehavior::Wrapping,
+                    }],
+                },
+                Stmt::TailExpr(Expr::Var("i".to_string())),
+            ],
+            low_ir: None,
+        };
+        let mut module = Module { name: "loop_test".to_string(), ..Default::default() };
+        module.functions.push(loop_fn);
+        let cert = analyze_module(&module);
+        let fa = &cert.functions[0];
+        assert_eq!(fa.loop_invariants.len(), 1);
+        assert_eq!(fa.loop_invariants[0].induction_var, "i");
+        assert_eq!(fa.loop_invariants[0].measure_expr, "64 - now.i");
     }
 }

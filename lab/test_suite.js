@@ -301,7 +301,7 @@ pub fn classify_status(code: u32) -> u32
         },
       },
       {
-        name: "16. v1.0.0 Tuple Structs (`CapabilityId(pub u64)`), `type` Aliases & `extern \"C\" fn`",
+        name: "16. v1.1.0 Tuple Structs (`CapabilityId(pub u64)`), `type` Aliases & `extern \"C\" fn`",
         run() {
           const src = `
 #![no_std]
@@ -323,7 +323,7 @@ pub extern "C" fn kernel_entry(addr: PhysAddr) -> u64 {
         },
       },
       {
-        name: "17. v1.0.0 IfLetLoweringPass (`if let` -> `match`, `while let` -> `loop { match ... }`)",
+        name: "17. v1.1.0 IfLetLoweringPass (`if let` -> `match`, `while let` -> `loop { match ... }`)",
         run() {
           const src = `
 pub fn process(opt: Option<u64>) -> u64 {
@@ -344,7 +344,7 @@ pub fn process(opt: Option<u64>) -> u64 {
         },
       },
       {
-        name: "18. v1.0.0 Generic MonomorphizationPass (`clamp::<u64>` -> `clamp_u64`) + Differential Proof",
+        name: "18. v1.1.0 Generic MonomorphizationPass (`clamp::<u64>` -> `clamp_u64`) + Differential Proof",
         run() {
           const src = `
 #![no_std]
@@ -365,7 +365,7 @@ pub fn clamp_page(off: u64, lim: u64) -> u64 {
         },
       },
       {
-        name: "19. v1.0.0 Bidirectional ZiqaKernel Capability Check (`if let` -> `match`) Differential Proof",
+        name: "19. v1.1.0 Bidirectional ZiqaKernel Capability Check (`if let` -> `match`) Differential Proof",
         run() {
           const src = `
 #![no_std]
@@ -527,7 +527,7 @@ pub extern "C" fn ziqa_cap_check(held: u64, required: u64) -> bool {
       for (const r of summary.results) {
         console.log(`${r.ok ? "[PASS]" : "[FAIL]"} ${r.name} (${r.ms}ms)${r.error ? " -> " + r.error : ""}`);
       }
-      console.log(`\nRattleBridge Lab Suite v1.0.0: ${summary.passed}/${summary.total} PASSED`);
+      console.log(`\nRattleBridge Lab Suite v1.1.0: ${summary.passed}/${summary.total} PASSED`);
       process.exit(summary.failed === 0 ? 0 : 1);
     }
     module.exports = { runAllTests };
