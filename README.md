@@ -1,4 +1,4 @@
-# RattleBridge (`rbridge`) v0.6.0
+# RattleBridge (`rbridge`) v0.6.1
 
 **Unified Bidirectional Language Infrastructure between Rust (`#![no_std]` / OS Kernels) and Anthropic's Rattle (`anthropics/rattle`).**
 
@@ -10,7 +10,7 @@ RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure wi
 
 ---
 
-## Workspace Crates (`v0.6.0` — 12 Crates, 0 External Dependencies)
+## Workspace Crates (`v0.6.1` — 12 Crates, 0 External Dependencies)
 
 | Crate / Folder | Responsibility |
 |---|---|
@@ -55,3 +55,17 @@ cargo run --bin rbridge -- convert-project examples/kernel-subsystem \
 # Convert verified Rattle (.rt) -> Pure #![no_std] Rust (Ring-0 kernel ready)
 cargo run --bin rbridge -- convert examples/verified-math/src/lib.rt --to rust --out ./out-kernel-rust
 ```
+
+---
+
+## Verified Capabilities & Known Limitations
+
+### What Is Verified End-to-End Today
+- **12-crate zero-dependency Rust workspace (`cargo test --workspace`):** Compiles with zero warnings on stable Rust (`1.100+`).
+- **Direction B (`Rattle .rt -> #![no_std] Rust`) bare-metal compilation:** Emitted Rust compiles directly with `rustc --target x86_64-unknown-none -D warnings` (zero warnings) alongside the `#![no_std]` `rattle-core-rs` crate.
+- **Unified Rust WebAssembly Engine (`crates/rb-wasm`):** Compiles to `wasm32-unknown-unknown` (`lab/rattle_bridge.wasm`, ~630 KB) and passes Node.js E2E tests (`node lab/test_wasm.js`).
+- **Bidirectional Differential Verifier (`rb-verifier`):** Verifies scalar functions, `struct`s, fixed-size arrays, tuples, and `impl` methods (`0 mismatches` across all repo examples).
+
+### Current Scope & Limitations
+- **Rust Language Subset:** `rb-rust-frontend` targets clean `#![no_std]` OS-kernel subsystems (structs, enums, unions, traits, impls, generics/turbofish, `match`, `if let`/`while let`, `for`, `?`, `#[repr(packed)]`, `static mut`). It is not a full replacement for `rustc_hir` (complex lifetime elision, procedural macros, and arbitrary `unsafe` pointer arithmetic are outside current scope).
+- **External Rattle / AnTT Toolchain Validation:** Direction A (`.rt` + `BUILD.bazel` + `.antt`) is currently validated by re-parsing with `rb-rattle-frontend` and differential execution in `rb-verifier`; generated `specs/Lib.antt` and `proofs/Lib.antt` files are proof obligation skeletons rather than automatically discharged AnTT proofs.

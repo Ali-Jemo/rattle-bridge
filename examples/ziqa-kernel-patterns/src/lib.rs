@@ -42,7 +42,7 @@ pub struct ZiqaInode {
 }
 const _: () = assert!(core::mem::size_of::<ZiqaInode>() == INODE_SIZE);
 
-pub fn clamp_val<T>(val: T, max: T) -> T {
+pub fn clamp_val<T: PartialOrd>(val: T, max: T) -> T {
     if val > max {
         max
     } else {

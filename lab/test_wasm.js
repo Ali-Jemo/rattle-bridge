@@ -22,8 +22,8 @@ async function main() {
     console.log(`[PASS] ${name} (${Date.now() - t0}ms)`);
   }
 
-  check("01. WASM version is 0.6.0", () => {
-    assert.strictEqual(rb.version(), "0.6.0");
+  check("01. WASM version is 0.6.1", () => {
+    assert.strictEqual(rb.version(), "0.6.1");
   });
 
   check("02. WASM Rust -> Rattle (ZiqaKernel patterns + TypeResolution + Monomorphization + PackedStruct)", () => {
@@ -39,7 +39,7 @@ async function main() {
     assert(rt.content.includes("pub fn clamp_val_u64"), "expected monomorphized clamp_val_u64");
   });
 
-  check("03. WASM Shift-Bound & Array-Index Contract Synthesis (v0.6.0)", () => {
+  check("03. WASM Shift-Bound & Array-Index Contract Synthesis (v0.6.1)", () => {
     const src = `
 #![no_std]
 pub fn read_slot(table: [u64; 16], idx: usize, shift: u64) -> u64 {
@@ -95,7 +95,7 @@ pub fn read_slot(table: [u64; 16], idx: usize, shift: u64) -> u64 {
     assert(rep.summary.length > 20);
   });
 
-  console.log(`\nRattleBridge WASM Suite v0.6.0: ${passed}/6 PASSED`);
+  console.log(`\nRattleBridge WASM Suite v0.6.1: ${passed}/6 PASSED`);
 }
 
 main().catch((err) => {

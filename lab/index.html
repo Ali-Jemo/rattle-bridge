@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RattleBridge Lab v0.4.0 — Interactive Rust ↔ Anthropic Rattle Compiler & Differential Verifier</title>
+  <title>RattleBridge Lab v0.6.1 — Interactive Rust ↔ Anthropic Rattle Compiler & Differential Verifier</title>
   <style>
     :root {
       --bg: #0b0f14;
@@ -165,7 +165,7 @@
   <header>
     <div class="brand">
       <span>RattleBridge Lab</span>
-      <span class="badge">rbridge v0.4.0 · RBIR + Verifier</span>
+      <span class="badge" id="engineBadge">rbridge v0.6.1 · RBIR + Verifier</span>
     </div>
     <div class="controls">
       <select id="presetSelect" title="Load example preset">
@@ -226,6 +226,7 @@
     </section>
   </main>
 
+  <script src="./wasm_bridge.js"></script>
   <script src="./engine.js"></script>
   <script src="./test_suite.js"></script>
   <script>
@@ -619,6 +620,21 @@ pub unsafe fn halt_cpu() {
     editor.value = PRESETS.ziqaKernel.code;
     directionSelect.value = PRESETS.ziqaKernel.direction;
     runCompile();
+
+  // Auto-load real Rust WebAssembly engine (`rb-wasm`) when served over HTTP(S)
+  if (window.RattleBridgeWasm) {
+    window.RattleBridgeWasm.loadRattleBridgeWasm("./rattle_bridge.wasm")
+      .then((wasmEngine) => {
+        window.__RB_WASM__ = wasmEngine;
+        const badge = document.getElementById("engineBadge");
+        if (badge) {
+          badge.textContent = `rbridge v${wasmEngine.version()} · Rust WASM Active`;
+        }
+      })
+      .catch(() => {
+        // Graceful fallback to JS engine when opened locally via file://
+      });
+  }
   </script>
 </body>
 </html>

@@ -230,7 +230,7 @@ impl RustBackend {
                     "{pad}{} {}= {};\n",
                     self.emit_expr(target),
                     op.symbol(),
-                    self.emit_expr(value)
+                    self.emit_expr_top(value)
                 )
             }
             Stmt::Return(Some(e)) => format!("{pad}return {};\n", self.emit_expr_top(e)),
