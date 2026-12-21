@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RattleBridge Lab v0.6.1 — Interactive Rust ↔ Anthropic Rattle Compiler & Differential Verifier</title>
+  <title>RattleBridge Lab v0.7.0 — Interactive Rust ↔ Anthropic Rattle Compiler & Differential Verifier</title>
   <style>
     :root {
       --bg: #0b0f14;
@@ -165,7 +165,7 @@
   <header>
     <div class="brand">
       <span>RattleBridge Lab</span>
-      <span class="badge" id="engineBadge">rbridge v0.6.1 · RBIR + Verifier</span>
+      <span class="badge" id="engineBadge">rbridge v0.7.0 · RBIR + Verifier</span>
     </div>
     <div class="controls">
       <select id="presetSelect" title="Load example preset">
@@ -489,6 +489,32 @@ pub unsafe fn halt_cpu() {
       try {
         lastResult = window.RattleBridgeEngine.compile(editor.value, opts);
         lastDiff = lastResult.ok ? window.RattleBridgeEngine.differentialVerify(editor.value, opts) : null;
+        if (window.__RB_WASM__) {
+          const isRattle = opts.direction === "rattle-to-rust";
+          const wRes = isRattle
+            ? window.__RB_WASM__.convertRattleToRust(editor.value)
+            : window.__RB_WASM__.convertRustToRattle(editor.value);
+          if (wRes && wRes.ok) {
+            lastResult.ok = true;
+            lastResult.files = wRes.files;
+            lastResult.diagnostics = (wRes.diagnostics || []).map((d) => ({
+              level: "Info",
+              feature: d.feature,
+              strategy: "wasm-rust",
+              message: d.message,
+            }));
+          }
+          const wDiff = window.__RB_WASM__.verify(editor.value, isRattle);
+          if (wDiff && wDiff.ok && wDiff.total_vectors > 0) {
+            lastDiff = {
+              functionsVerified: wDiff.functions_verified,
+              totalVectors: wDiff.total_vectors,
+              mismatches: wDiff.mismatches,
+              cases: (lastDiff && lastDiff.cases) || [],
+              summary: wDiff.summary,
+            };
+          }
+        }
         const dt = (performance.now() - t0).toFixed(2);
         timingLabel.textContent = `${dt} ms · ${lastResult.tokens.length} tokens`;
         if (!lastResult.ok) {

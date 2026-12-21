@@ -185,6 +185,14 @@ impl RattleBackend {
                 out.push_str("    }");
                 out
             }
+            Expr::UnsafeBlock(stmts) => {
+                let mut out = String::from("unsafe {\n");
+                for s in stmts {
+                    out.push_str(&self.emit_stmt(s, 2));
+                }
+                out.push_str("    }");
+                out
+            }
         }
     }
 
@@ -627,11 +635,17 @@ impl RattleBackend {
              use Rattle.{crate_name}.crate.needs as needs\n"
         );
         for f in &module.functions {
-            if !f.contracts.ensures.is_empty() {
+            if !f.contracts.requires.is_empty() || !f.contracts.ensures.is_empty() || f.contracts.is_total {
+                out.push_str(&format!("\n-- Proof obligation for `{}`\n", f.name));
+                for req in &f.contracts.requires {
+                    out.push_str(&format!("--   requires: {}\n", req.expression));
+                }
+                for ens in &f.contracts.ensures {
+                    out.push_str(&format!("--   ensures:  {}\n", ens.expression));
+                }
                 out.push_str(&format!(
-                    "\n-- Proof obligation skeleton for `{}` (discharged by default_tactic / grind_qf)\n\
-                     -- pub {} {{𝓁}} : needs.{}-needs {{𝓁}}\n",
-                    f.name, f.name, f.name
+                    "pub {} {{𝓁}} : needs.{}-needs {{𝓁}} := default_tactic\n",
+                    f.name, f.name
                 ));
             }
         }

@@ -1,4 +1,4 @@
-# RattleBridge (`rbridge`) v0.6.1
+# RattleBridge (`rbridge`) v0.7.0
 
 **Unified Bidirectional Language Infrastructure between Rust (`#![no_std]` / OS Kernels) and Anthropic's Rattle (`anthropics/rattle`).**
 
@@ -10,7 +10,7 @@ RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure wi
 
 ---
 
-## Workspace Crates (`v0.6.1` — 12 Crates, 0 External Dependencies)
+## Workspace Crates (`v0.7.0` — 12 Crates, 0 External Dependencies)
 
 | Crate / Folder | Responsibility |
 |---|---|

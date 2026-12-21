@@ -413,7 +413,7 @@ impl<'a> Evaluator<'a> {
                 }
                 Err(EvalValue::Panic("non_exhaustive_match".to_string()))
             }
-            Expr::Block(stmts) => {
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
                 let mut local = env.clone();
                 let (_, res) = self.eval_block(stmts, &mut local)?;
                 Ok(res)

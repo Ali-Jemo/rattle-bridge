@@ -131,6 +131,7 @@ pub enum Type {
     Usize,
     Isize,
     Array { element: Box<Type>, length: usize },
+    ConstGenericArray { element: Box<Type>, length_expr: String },
     Slice { element: Box<Type> },
     Tuple(Vec<Type>),
     Reference { target: Box<Type>, mutability: Mutability },
@@ -194,6 +195,9 @@ impl Type {
             Type::Isize => "isize".to_string(),
             Type::Array { element, length } => {
                 format!("[{}; {}]", element.format_rust_like(), length)
+            }
+            Type::ConstGenericArray { element, length_expr } => {
+                format!("[{}; {}]", element.format_rust_like(), length_expr)
             }
             Type::Slice { element } => format!("[{}]", element.format_rust_like()),
             Type::Tuple(elems) => {
@@ -570,6 +574,7 @@ pub enum Expr {
         arms: Vec<MatchArm>,
     },
     Block(Vec<Stmt>),
+    UnsafeBlock(Vec<Stmt>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1128,7 +1133,7 @@ impl LowBuilder {
                 self.switch_to(join_bb);
                 Operand::Value(result_val)
             }
-            Expr::Block(stmts) => self
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => self
                 .lower_stmts(stmts)
                 .unwrap_or(Operand::Constant(Constant::Unit)),
         }

@@ -181,6 +181,14 @@ impl RustBackend {
                 out.push_str("    }");
                 out
             }
+            Expr::UnsafeBlock(stmts) => {
+                let mut out = String::from("unsafe {\n");
+                for s in stmts {
+                    out.push_str(&self.emit_stmt(s, 2));
+                }
+                out.push_str("    }");
+                out
+            }
         }
     }
 

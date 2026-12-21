@@ -1336,20 +1336,28 @@ impl<'a> Parser<'a> {
             let elem = self.parse_type()?;
             if self.eat(&TokenKind::Semi) {
                 let tok = self.advance();
-                let length = match tok.kind {
-                    TokenKind::Int(n) => n as usize,
+                match tok.kind {
+                    TokenKind::Int(n) => {
+                        self.expect(&TokenKind::RBracket)?;
+                        return Ok(Type::Array {
+                            element: Box::new(elem),
+                            length: n as usize,
+                        });
+                    }
+                    TokenKind::Ident(ident) => {
+                        self.expect(&TokenKind::RBracket)?;
+                        return Ok(Type::ConstGenericArray {
+                            element: Box::new(elem),
+                            length_expr: ident,
+                        });
+                    }
                     other => {
                         return Err(BridgeError::new(format!(
-                            "line {}: expected array length integer, found {:?}",
+                            "line {}: expected array length integer or const generic ident, found {:?}",
                             tok.line, other
                         )));
                     }
-                };
-                self.expect(&TokenKind::RBracket)?;
-                return Ok(Type::Array {
-                    element: Box::new(elem),
-                    length,
-                });
+                }
             }
             self.expect(&TokenKind::RBracket)?;
             return Ok(Type::Slice {
@@ -2035,6 +2043,17 @@ impl<'a> Parser<'a> {
             TokenKind::LBrace => {
                 let stmts = self.parse_block()?;
                 Ok(Expr::Block(stmts))
+            }
+            TokenKind::Ident(ref name) if name == "unsafe" && matches!(self.peek_n(1).kind, TokenKind::LBrace) => {
+                let line = tok.line;
+                self.advance();
+                let stmts = self.parse_block()?;
+                self.features.push(FeatureUsage {
+                    feature: "unsafe_block".to_string(),
+                    location: format!("line {line}"),
+                    detail: "unsafe { ... } block (manual proof obligation in Rattle)".to_string(),
+                });
+                Ok(Expr::UnsafeBlock(stmts))
             }
             TokenKind::Ident(ref name) if name == "true" => {
                 self.advance();

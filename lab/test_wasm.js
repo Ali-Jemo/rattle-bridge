@@ -22,8 +22,8 @@ async function main() {
     console.log(`[PASS] ${name} (${Date.now() - t0}ms)`);
   }
 
-  check("01. WASM version is 0.6.1", () => {
-    assert.strictEqual(rb.version(), "0.6.1");
+  check("01. WASM version is 0.7.0", () => {
+    assert.strictEqual(rb.version(), "0.7.0");
   });
 
   check("02. WASM Rust -> Rattle (ZiqaKernel patterns + TypeResolution + Monomorphization + PackedStruct)", () => {
@@ -39,7 +39,7 @@ async function main() {
     assert(rt.content.includes("pub fn clamp_val_u64"), "expected monomorphized clamp_val_u64");
   });
 
-  check("03. WASM Shift-Bound & Array-Index Contract Synthesis (v0.6.1)", () => {
+  check("03. WASM Shift-Bound & Array-Index Contract Synthesis (v0.7.0)", () => {
     const src = `
 #![no_std]
 pub fn read_slot(table: [u64; 16], idx: usize, shift: u64) -> u64 {
@@ -95,7 +95,23 @@ pub fn read_slot(table: [u64; 16], idx: usize, shift: u64) -> u64 {
     assert(rep.summary.length > 20);
   });
 
-  console.log(`\nRattleBridge WASM Suite v0.6.1: ${passed}/6 PASSED`);
+
+  check("07. WASM MMIO Driver (const generics + unsafe block + raw ptr nonnull contract + structured AnTT)", () => {
+    const src = fs.readFileSync(
+      path.join(__dirname, "../examples/mmio-driver/src/lib.rs"),
+      "utf8"
+    );
+    const res = rb.convertRustToRattle(src);
+    assert.strictEqual(res.ok, true, res.error);
+    const rt = res.files.find((f) => f.path.endsWith(".rt")).content;
+    const proofs = res.files.find((f) => f.path === "proofs/Lib.antt").content;
+    assert(rt.includes("pub raw: [u8; 16]"), "expected 16-byte lowered DmaDescriptor via PhysAddr alias");
+    assert(rt.includes("reg ≢ null"), `expected raw pointer nonnull contract in:\n${rt}`);
+    assert(rt.includes("shift < 64"), `expected shift < 64 contract in:\n${rt}`);
+    assert(proofs.includes(":= default_tactic"), "expected structured AnTT proof obligation");
+  });
+
+  console.log(`\nRattleBridge WASM Suite v0.7.0: ${passed}/7 PASSED`);
 }
 
 main().catch((err) => {

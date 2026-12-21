@@ -190,7 +190,7 @@ impl TypeResolutionPass {
                     Self::resolve_type(ty, aliases, depth + 1, resolved_count);
                 }
             }
-            Type::Array { element, .. } | Type::Slice { element } => {
+            Type::Array { element, .. } | Type::ConstGenericArray { element, .. } | Type::Slice { element } => {
                 Self::resolve_type(element, aliases, depth + 1, resolved_count);
             }
             Type::Tuple(elems) => {
@@ -276,7 +276,7 @@ impl TypeResolutionPass {
                     Self::resolve_stmts(&mut arm.body, aliases, count);
                 }
             }
-            Expr::Block(stmts) => Self::resolve_stmts(stmts, aliases, count),
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => Self::resolve_stmts(stmts, aliases, count),
             _ => {}
         }
     }
@@ -845,7 +845,7 @@ impl TryOperatorLoweringPass {
                     Self::lower_stmts(&mut arm.body, count);
                 }
             }
-            Expr::Block(stmts) => Self::lower_stmts(stmts, count),
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => Self::lower_stmts(stmts, count),
             Expr::Literal(_) | Expr::Var(_) | Expr::Path(_) | Expr::MacroCall { .. } => {}
         }
     }
@@ -976,7 +976,7 @@ impl IfLetLoweringPass {
                     Self::lower_stmts(&mut arm.body, count);
                 }
             }
-            Expr::Block(stmts) => Self::lower_stmts(stmts, count),
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => Self::lower_stmts(stmts, count),
             Expr::Literal(_) | Expr::Var(_) | Expr::Path(_) | Expr::MacroCall { .. } => {}
         }
     }
@@ -1194,7 +1194,7 @@ impl MonomorphizationPass {
                     Self::subst_stmts(&mut arm.body, map);
                 }
             }
-            Expr::Block(stmts) => Self::subst_stmts(stmts, map),
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => Self::subst_stmts(stmts, map),
             _ => {}
         }
     }
@@ -1321,7 +1321,7 @@ impl MonomorphizationPass {
                     Self::rewrite_calls_in_stmts(&mut arm.body, generic_fns, specialized, next_fn_id);
                 }
             }
-            Expr::Block(stmts) => {
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
                 Self::rewrite_calls_in_stmts(stmts, generic_fns, specialized, next_fn_id);
             }
             _ => {}
@@ -1579,7 +1579,7 @@ impl ConstantFoldingPass {
                 Self::fold_expr(scrutinee, folded);
                 for arm in arms { Self::fold_stmts(&mut arm.body, folded); }
             }
-            Expr::Block(stmts) => Self::fold_stmts(stmts, folded),
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => Self::fold_stmts(stmts, folded),
             _ => {}
         }
     }
@@ -1733,7 +1733,7 @@ impl ContractSynthesisPass {
                     Self::scan_stmts(&arm.body, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop);
                 }
             }
-            Expr::Block(stmts) => Self::scan_stmts(stmts, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop),
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => Self::scan_stmts(stmts, param_names, array_lens, nonzero_params, shift_params, index_bounds, has_loop),
             _ => {}
         }
     }
@@ -1815,6 +1815,18 @@ impl ContractSynthesisPass {
                     }
                 }
                 _ => {}
+            }
+        }
+        for p in &func.parameters {
+            if matches!(p.ty, Type::Pointer { .. }) {
+                let clause = format!("{} ≢ null", p.name);
+                if !func.contracts.requires.iter().any(|c| c.expression == clause) {
+                    func.contracts.requires.push(ContractClause {
+                        name: Some(format!("{}_nonnull", p.name)),
+                        expression: clause,
+                    });
+                    *synthesized += 1;
+                }
             }
         }
         let mut nonzero = Vec::new();
@@ -1956,7 +1968,7 @@ impl OverflowPolicyPass {
                     self.rewrite_stmts(&mut arm.body);
                 }
             }
-            Expr::Block(stmts) => self.rewrite_stmts(stmts),
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => self.rewrite_stmts(stmts),
             Expr::Literal(_) | Expr::Var(_) | Expr::Path(_) | Expr::MacroCall { .. } => {}
         }
     }
@@ -2155,7 +2167,7 @@ fn collect_calls_in_expr(expr: &Expr, out: &mut HashSet<String>) {
                 collect_calls_in_stmts(&arm.body, out);
             }
         }
-        Expr::Block(stmts) => collect_calls_in_stmts(stmts, out),
+        Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => collect_calls_in_stmts(stmts, out),
         Expr::Literal(_) | Expr::Var(_) | Expr::Path(_) | Expr::MacroCall { .. } => {}
     }
 }
