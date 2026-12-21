@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rb-ir",
+    "crates/rb-core",
+    "crates/rb-rust-frontend",
+    "crates/rb-rattle-frontend",
+    "crates/rb-lowering",
+    "crates/rb-backend-rattle",
+    "crates/rb-backend-rust",
+    "crates/rb-cargo",
+    "crates/rattle-core-rs",
+    "crates/rb-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "RattleBridge — Unified Bidirectional Language Infrastructure between Rust and Anthropic's Rattle"

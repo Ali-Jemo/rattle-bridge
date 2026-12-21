@@ -1,0 +1,7 @@
+# Native Rattle Rust Compatibility Library (RRCL)
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rrcl",
+    deps = ["@rattle//library/core"],
+)

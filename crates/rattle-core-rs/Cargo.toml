@@ -1,0 +1,8 @@
+[package]
+name = "rattle-core-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-cost #![no_std] Rust runtime primitives matching Rattle's Slot<T> and Seen<T> for bare-metal kernel builds"
+
+[dependencies]

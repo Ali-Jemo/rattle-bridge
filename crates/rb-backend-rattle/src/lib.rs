@@ -1,0 +1,650 @@
+//! Native Rattle Backend (`rb-backend-rattle`) v0.2.0
+//!
+//! Generates real, build-ready Anthropic Rattle projects (`BUILD.bazel`, `src/lib.rt` or
+//! `src/main.rt`, plus `specs/Lib.antt` and `proofs/Lib.antt`) from unified RBIR,
+//! supporting generics, traits, impl blocks, match/patterns, for/ranges, closures, and `?`.
+
+use rb_core::{Backend, BridgeError, BridgeResult, GeneratedFile};
+use rb_ir::{
+    format_generics, BinaryOperator, Expr, Function, Literal, MatchArm, Module, Mutability,
+    OverflowBehavior, ReprKind, Stmt, UnaryOperator, Visibility,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RattleEmissionMode {
+    RustDialect,
+    PlainRattle,
+}
+
+pub struct RattleBackend {
+    pub mode: RattleEmissionMode,
+}
+
+impl RattleBackend {
+    pub fn new(mode: RattleEmissionMode) -> Self {
+        Self { mode }
+    }
+
+    fn emit_repr(repr: ReprKind) -> Option<String> {
+        match repr {
+            ReprKind::Default => None,
+            ReprKind::C => Some("#[repr(C)]".to_string()),
+            ReprKind::Packed => Some("#[repr(C)] // lowered from packed".to_string()),
+            ReprKind::Transparent => Some("#[repr(transparent)]".to_string()),
+            ReprKind::Int(bits, false) => Some(format!("#[repr(u{bits})]")),
+            ReprKind::Int(bits, true) => Some(format!("#[repr(i{bits})]")),
+        }
+    }
+
+    fn emit_match_arm(&self, arm: &MatchArm, indent: usize) -> String {
+        let pad = "    ".repeat(indent);
+        let guard = arm
+            .guard
+            .as_ref()
+            .map(|g| format!(" if {}", self.emit_expr(g)))
+            .unwrap_or_default();
+        if arm.body.len() == 1 {
+            if let Stmt::TailExpr(e) = &arm.body[0] {
+                return format!(
+                    "{pad}{}{guard} => {},\n",
+                    arm.pattern.format_rust_like(),
+                    self.emit_expr(e)
+                );
+            }
+        }
+        let mut out = format!("{pad}{}{guard} => {{\n", arm.pattern.format_rust_like());
+        for s in &arm.body {
+            out.push_str(&self.emit_stmt(s, indent + 1));
+        }
+        out.push_str(&format!("{pad}}},\n"));
+        out
+    }
+
+    fn emit_expr(&self, expr: &Expr) -> String {
+        match expr {
+            Expr::Literal(lit) => match lit {
+                Literal::Int(v) => v.to_string(),
+                Literal::Unsigned(v) => v.to_string(),
+                Literal::Bool(b) => b.to_string(),
+                Literal::Char(c) => format!("'{c}'"),
+                Literal::Str(s) => format!("{s:?}"),
+                Literal::Unit => "()".to_string(),
+            },
+            Expr::Var(v) => v.clone(),
+            Expr::Path(segs) => segs.join("::"),
+            Expr::Binary { op, left, right, overflow } => {
+                let l = self.emit_expr(left);
+                let r = self.emit_expr(right);
+                if *overflow == OverflowBehavior::Wrapping && op.is_overflow_sensitive() {
+                    let method = match op {
+                        BinaryOperator::Add => Some("wrapping_add"),
+                        BinaryOperator::Subtract => Some("wrapping_sub"),
+                        BinaryOperator::Multiply => Some("wrapping_mul"),
+                        _ => None,
+                    };
+                    if let Some(m) = method {
+                        return format!("({l}).{m}({r})");
+                    }
+                }
+                format!("({l} {} {r})", op.symbol())
+            }
+            Expr::Unary { op, operand } => {
+                let inner = self.emit_expr(operand);
+                match op {
+                    UnaryOperator::Negate => format!("(-{inner})"),
+                    UnaryOperator::Not => format!("(!{inner})"),
+                    UnaryOperator::Deref => format!("(*{inner})"),
+                    UnaryOperator::Ref => format!("(&{inner})"),
+                    UnaryOperator::RefMut => format!("(&mut {inner})"),
+                }
+            }
+            Expr::Cast { expr, ty } => {
+                format!("({} as {})", self.emit_expr(expr), ty.format_rust_like())
+            }
+            Expr::Try(inner) => format!("{}?", self.emit_expr(inner)),
+            Expr::Range { start, end, inclusive } => {
+                let s = start.as_ref().map(|e| self.emit_expr(e)).unwrap_or_default();
+                let e = end.as_ref().map(|e| self.emit_expr(e)).unwrap_or_default();
+                let op = if *inclusive { "..=" } else { ".." };
+                format!("{s}{op}{e}")
+            }
+            Expr::Closure { params, body } => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|(n, ty)| match ty {
+                        Some(t) => format!("{n}: {}", t.format_rust_like()),
+                        None => n.clone(),
+                    })
+                    .collect();
+                format!("|{}| {}", ps.join(", "), self.emit_expr(body))
+            }
+            Expr::Call { callee, args } => {
+                let rendered: Vec<String> = args.iter().map(|a| self.emit_expr(a)).collect();
+                format!("{callee}({})", rendered.join(", "))
+            }
+            Expr::MacroCall { name, raw_args } => format!("{name}!({raw_args})"),
+            Expr::MethodCall { receiver, method, args } => {
+                let rendered: Vec<String> = args.iter().map(|a| self.emit_expr(a)).collect();
+                format!("{}.{method}({})", self.emit_expr(receiver), rendered.join(", "))
+            }
+            Expr::Field { base, field } => format!("{}.{field}", self.emit_expr(base)),
+            Expr::Index { base, index } => {
+                format!("{}[{}]", self.emit_expr(base), self.emit_expr(index))
+            }
+            Expr::StructInit { name, fields } => {
+                let rendered: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", self.emit_expr(v)))
+                    .collect();
+                format!("{name} {{ {} }}", rendered.join(", "))
+            }
+            Expr::ArrayInit(items) => {
+                let rendered: Vec<String> = items.iter().map(|e| self.emit_expr(e)).collect();
+                format!("[{}]", rendered.join(", "))
+            }
+            Expr::ArrayRepeat { value, count } => {
+                format!("[{}; {}]", self.emit_expr(value), count)
+            }
+            Expr::Tuple(items) => {
+                let rendered: Vec<String> = items.iter().map(|e| self.emit_expr(e)).collect();
+                format!("({})", rendered.join(", "))
+            }
+            Expr::If { condition, then_branch, else_branch } => {
+                let mut out = format!("if {} {{\n", self.emit_expr(condition));
+                for s in then_branch {
+                    out.push_str(&self.emit_stmt(s, 2));
+                }
+                out.push_str("    }");
+                if let Some(eb) = else_branch {
+                    out.push_str(" else {\n");
+                    for s in eb {
+                        out.push_str(&self.emit_stmt(s, 2));
+                    }
+                    out.push_str("    }");
+                }
+                out
+            }
+            Expr::Match { scrutinee, arms } => {
+                let mut out = format!("match {} {{\n", self.emit_expr(scrutinee));
+                for arm in arms {
+                    out.push_str(&self.emit_match_arm(arm, 2));
+                }
+                out.push_str("    }");
+                out
+            }
+            Expr::Block(stmts) => {
+                let mut out = String::from("{\n");
+                for s in stmts {
+                    out.push_str(&self.emit_stmt(s, 2));
+                }
+                out.push_str("    }");
+                out
+            }
+        }
+    }
+
+    fn emit_stmt(&self, stmt: &Stmt, indent: usize) -> String {
+        let pad = "    ".repeat(indent);
+        match stmt {
+            Stmt::Let { name, mutable, ty, value } => {
+                let m = if *mutable { "mut " } else { "" };
+                let t = ty
+                    .as_ref()
+                    .map(|t| format!(": {}", t.format_rust_like()))
+                    .unwrap_or_default();
+                format!("{pad}let {m}{name}{t} = {};\n", self.emit_expr(value))
+            }
+            Stmt::Assign { target, value } => {
+                format!("{pad}{} = {};\n", self.emit_expr(target), self.emit_expr(value))
+            }
+            Stmt::CompoundAssign { target, op, value, overflow } => {
+                if *overflow == OverflowBehavior::Wrapping
+                    && matches!(
+                        op,
+                        BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply
+                    )
+                {
+                    let lhs = self.emit_expr(target);
+                    let rhs = self.emit_expr(value);
+                    let m = match op {
+                        BinaryOperator::Add => "wrapping_add",
+                        BinaryOperator::Subtract => "wrapping_sub",
+                        _ => "wrapping_mul",
+                    };
+                    format!("{pad}{lhs} = ({lhs}).{m}({rhs});\n")
+                } else {
+                    format!(
+                        "{pad}{} {}= {};\n",
+                        self.emit_expr(target),
+                        op.symbol(),
+                        self.emit_expr(value)
+                    )
+                }
+            }
+            Stmt::Return(Some(e)) => format!("{pad}return {};\n", self.emit_expr(e)),
+            Stmt::Return(None) => format!("{pad}return;\n"),
+            Stmt::While { condition, body } => {
+                let mut out = format!("{pad}while {} {{\n", self.emit_expr(condition));
+                for s in body {
+                    out.push_str(&self.emit_stmt(s, indent + 1));
+                }
+                out.push_str(&format!("{pad}}}\n"));
+                out
+            }
+            Stmt::For { var, iter, body } => {
+                let mut out = format!("{pad}for {var} in {} {{\n", self.emit_expr(iter));
+                for s in body {
+                    out.push_str(&self.emit_stmt(s, indent + 1));
+                }
+                out.push_str(&format!("{pad}}}\n"));
+                out
+            }
+            Stmt::Loop { body } => {
+                let mut out = format!("{pad}loop {{\n");
+                for s in body {
+                    out.push_str(&self.emit_stmt(s, indent + 1));
+                }
+                out.push_str(&format!("{pad}}}\n"));
+                out
+            }
+            Stmt::Break => format!("{pad}break;\n"),
+            Stmt::Continue => format!("{pad}continue;\n"),
+            Stmt::If { condition, then_branch, else_branch } => {
+                let mut out = format!("{pad}if {} {{\n", self.emit_expr(condition));
+                for s in then_branch {
+                    out.push_str(&self.emit_stmt(s, indent + 1));
+                }
+                out.push_str(&format!("{pad}}}"));
+                if let Some(eb) = else_branch {
+                    out.push_str(" else {\n");
+                    for s in eb {
+                        out.push_str(&self.emit_stmt(s, indent + 1));
+                    }
+                    out.push_str(&format!("{pad}}}"));
+                }
+                out.push('\n');
+                out
+            }
+            Stmt::Match { scrutinee, arms } => {
+                let mut out = format!("{pad}match {} {{\n", self.emit_expr(scrutinee));
+                for arm in arms {
+                    out.push_str(&self.emit_match_arm(arm, indent + 1));
+                }
+                out.push_str(&format!("{pad}}}\n"));
+                out
+            }
+            Stmt::Prove(prop) => {
+                if self.mode == RattleEmissionMode::PlainRattle {
+                    format!("{pad}prove! {{ {prop} }};\n")
+                } else {
+                    format!("{pad}// [rbridge] prove! {{ {prop} }}\n")
+                }
+            }
+            Stmt::Expr(e) => format!("{pad}{};\n", self.emit_expr(e)),
+            Stmt::TailExpr(e) => format!("{pad}{}\n", self.emit_expr(e)),
+        }
+    }
+
+    fn emit_function(&self, func: &Function, indent: usize) -> String {
+        let pad = "    ".repeat(indent);
+        let mut out = String::new();
+        if self.mode == RattleEmissionMode::PlainRattle {
+            if func.contracts.is_total {
+                out.push_str(&format!("{pad}#[total]\n"));
+            } else if func.contracts.never_panics {
+                out.push_str(&format!("{pad}#[never_panics]\n"));
+            }
+            if func.contracts.unconfined {
+                out.push_str(&format!("{pad}#[unconfined]\n"));
+            }
+        }
+        let vis = if func.visibility == Visibility::Public { "pub " } else { "" };
+        let ckw = if func.is_const { "const " } else { "" };
+        let ukw = if func.is_unsafe { "unsafe " } else { "" };
+        let mut params = Vec::new();
+        if let Some(recv) = func.receiver.format_param() {
+            params.push(recv.to_string());
+        }
+        for p in &func.parameters {
+            let m = if p.mutable { "mut " } else { "" };
+            params.push(format!("{m}{}: {}", p.name, p.ty.format_rust_like()));
+        }
+        let ret = if func.return_type == rb_ir::Type::Unit {
+            String::new()
+        } else {
+            format!(" -> {}", func.return_type.format_rust_like())
+        };
+        out.push_str(&format!(
+            "{pad}{vis}{ckw}{ukw}fn {}{}({}){ret}",
+            func.name,
+            format_generics(&func.generics),
+            params.join(", ")
+        ));
+
+        if self.mode == RattleEmissionMode::PlainRattle
+            && (!func.contracts.requires.is_empty() || !func.contracts.ensures.is_empty())
+        {
+            for req in &func.contracts.requires {
+                match &req.name {
+                    Some(n) => out.push_str(&format!("\n{pad}    requires {n} {{ {} }}", req.expression)),
+                    None => out.push_str(&format!("\n{pad}    requires {{ {} }}", req.expression)),
+                }
+            }
+            for ens in &func.contracts.ensures {
+                match &ens.name {
+                    Some(n) => out.push_str(&format!("\n{pad}    ensures {n} {{ {} }}", ens.expression)),
+                    None => out.push_str(&format!("\n{pad}    ensures {{ {} }}", ens.expression)),
+                }
+            }
+            out.push_str(&format!("\n{pad}{{\n"));
+        } else {
+            out.push_str(" {\n");
+        }
+
+        for stmt in &func.body {
+            out.push_str(&self.emit_stmt(stmt, indent + 1));
+        }
+        out.push_str(&format!("{pad}}}\n\n"));
+        out
+    }
+
+    pub fn emit_source(&self, module: &Module) -> String {
+        let mut out = String::new();
+        out.push_str("// Generated by RattleBridge (rbridge) v0.2.0\n");
+        out.push_str("// Target: Anthropic Rattle (anthropics/rattle)\n\n");
+
+        if self.mode == RattleEmissionMode::RustDialect {
+            out.push_str("#![dialect(Rust)]\n\n");
+        }
+
+        for (vis, sub) in &module.submodules {
+            let v = if *vis == Visibility::Public { "pub " } else { "" };
+            out.push_str(&format!("{v}mod {sub};\n"));
+        }
+        if !module.submodules.is_empty() {
+            out.push('\n');
+        }
+
+        for imp in &module.imports {
+            if !imp.contains("core::arch") {
+                out.push_str(&format!("use {imp};\n"));
+            }
+        }
+        if !module.imports.is_empty() {
+            out.push('\n');
+        }
+
+        for c in &module.consts {
+            let vis = if c.visibility == Visibility::Public { "pub " } else { "" };
+            out.push_str(&format!(
+                "{vis}const {}: {} = {};\n",
+                c.name,
+                c.ty.format_rust_like(),
+                self.emit_expr(&c.value)
+            ));
+        }
+        for st in &module.statics {
+            let vis = if st.visibility == Visibility::Public { "pub " } else { "" };
+            if st.mutability == Mutability::Mutable {
+                out.push_str("// [rbridge] WARNING: `static mut` lowered/placeholder\n");
+            }
+            out.push_str(&format!(
+                "{vis}static {}: {} = {};\n",
+                st.name,
+                st.ty.format_rust_like(),
+                self.emit_expr(&st.value)
+            ));
+        }
+        if !module.consts.is_empty() || !module.statics.is_empty() {
+            out.push('\n');
+        }
+
+        for s in &module.structs {
+            if let Some(r) = Self::emit_repr(s.repr) {
+                out.push_str(&format!("{r}\n"));
+            }
+            if !s.derives.is_empty() {
+                out.push_str(&format!("#[derive({})]\n", s.derives.join(", ")));
+            }
+            let vis = if s.visibility == Visibility::Public { "pub " } else { "" };
+            out.push_str(&format!(
+                "{vis}struct {}{} {{\n",
+                s.name,
+                format_generics(&s.generics)
+            ));
+            for f in &s.fields {
+                let fvis = if f.visibility == Visibility::Public { "pub " } else { "" };
+                out.push_str(&format!("    {fvis}{}: {},\n", f.name, f.ty.format_rust_like()));
+            }
+            if self.mode == RattleEmissionMode::PlainRattle {
+                for g in &s.ghost_fields {
+                    out.push_str(&format!("    ghost {}: {{ {} }},\n", g.name, g.predicate));
+                }
+            }
+            out.push_str("}\n\n");
+        }
+
+        for e in &module.enums {
+            if let Some(r) = Self::emit_repr(e.repr) {
+                out.push_str(&format!("{r}\n"));
+            }
+            if !e.derives.is_empty() {
+                out.push_str(&format!("#[derive({})]\n", e.derives.join(", ")));
+            }
+            let vis = if e.visibility == Visibility::Public { "pub " } else { "" };
+            out.push_str(&format!(
+                "{vis}enum {}{} {{\n",
+                e.name,
+                format_generics(&e.generics)
+            ));
+            for v in &e.variants {
+                if !v.fields.is_empty() {
+                    let tys: Vec<String> = v.fields.iter().map(|t| t.format_rust_like()).collect();
+                    out.push_str(&format!("    {}({}),\n", v.name, tys.join(", ")));
+                } else if let Some(d) = v.discriminant {
+                    out.push_str(&format!("    {} = {d},\n", v.name));
+                } else {
+                    out.push_str(&format!("    {},\n", v.name));
+                }
+            }
+            out.push_str("}\n\n");
+        }
+
+        for tr in &module.traits {
+            let vis = if tr.visibility == Visibility::Public { "pub " } else { "" };
+            let sup = if tr.supertraits.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", tr.supertraits.join(" + "))
+            };
+            out.push_str(&format!(
+                "{vis}trait {}{}{sup} {{\n",
+                tr.name,
+                format_generics(&tr.generics)
+            ));
+            if self.mode == RattleEmissionMode::PlainRattle {
+                for g in &tr.ghost_members {
+                    out.push_str(&format!("    ghost {}: {{ {} }};\n", g.name, g.predicate));
+                }
+            }
+            for m in &tr.methods {
+                let mut params = Vec::new();
+                if let Some(r) = m.receiver.format_param() {
+                    params.push(r.to_string());
+                }
+                for p in &m.parameters {
+                    params.push(format!("{}: {}", p.name, p.ty.format_rust_like()));
+                }
+                let ret = if m.return_type == rb_ir::Type::Unit {
+                    String::new()
+                } else {
+                    format!(" -> {}", m.return_type.format_rust_like())
+                };
+                out.push_str(&format!("    fn {}({}){ret}", m.name, params.join(", ")));
+                if let Some(body) = &m.default_body {
+                    out.push_str(" {\n");
+                    for s in body {
+                        out.push_str(&self.emit_stmt(s, 2));
+                    }
+                    out.push_str("    }\n");
+                } else {
+                    out.push_str(";\n");
+                }
+            }
+            out.push_str("}\n\n");
+        }
+
+        for imp in &module.impls {
+            let gen = format_generics(&imp.generics);
+            match &imp.trait_name {
+                Some(t) => out.push_str(&format!("impl{gen} {t} for {} {{\n", imp.target_type)),
+                None => out.push_str(&format!("impl{gen} {} {{\n", imp.target_type)),
+            }
+            if self.mode == RattleEmissionMode::PlainRattle {
+                for (gname, gval) in &imp.ghost_defs {
+                    out.push_str(&format!("    ghost {gname} = {{ {gval} }};\n"));
+                }
+            }
+            for m in &imp.methods {
+                out.push_str(&self.emit_function(m, 1));
+            }
+            out.push_str("}\n\n");
+        }
+
+        for func in &module.functions {
+            out.push_str(&self.emit_function(func, 0));
+        }
+
+        out
+    }
+
+    pub fn emit_build_bazel(&self, module: &Module) -> String {
+        let rule = if module.is_binary {
+            "rattle_binary"
+        } else {
+            "rattle_library"
+        };
+        let dep = if module.no_std {
+            "\"@rattle//library/core\""
+        } else {
+            "\"@rattle//library/std\""
+        };
+        format!(
+            "# Generated by RattleBridge (rbridge) v0.2.0\n\
+             load(\"@rattle//bazel:rules.bzl\", \"{rule}\")\n\n\
+             {rule}(\n\
+             \x20   name = \"{name}\",\n\
+             \x20   deps = [{dep}],\n\
+             )\n",
+            name = module.name.replace('-', "_"),
+        )
+    }
+
+    pub fn emit_specs_lib_antt(&self, module: &Module) -> String {
+        format!(
+            "-- Generated by RattleBridge (rbridge) v0.2.0\n\
+             -- Add AnTT specification definitions for `{}` here.\n\
+             from RattleGenerated.Prelude use ℕ, List, length, ◌≡◌\n",
+            module.name
+        )
+    }
+
+    pub fn emit_proofs_lib_antt(&self) -> String {
+        "-- Generated by RattleBridge (rbridge) v0.2.0\n\
+         from RattleGenerated.Prelude use ThisTarget\n\
+         mod proofs ⦃this_target : ThisTarget⦄ where\n\n\
+         pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n"
+            .to_string()
+    }
+}
+
+impl Backend for RattleBackend {
+    fn name(&self) -> &str {
+        "rattle-native-backend"
+    }
+
+    fn validate(&self, module: &Module) -> BridgeResult<()> {
+        for u in &module.feature_usages {
+            if u.feature == "asm_macro" {
+                return Err(BridgeError::new(format!(
+                    "cannot emit native Rattle: unsupported `asm!` at {}",
+                    u.location
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn generate(&self, module: &Module) -> BridgeResult<Vec<GeneratedFile>> {
+        let root_file = if module.is_binary {
+            "src/main.rt"
+        } else {
+            "src/lib.rt"
+        };
+        let mut files = vec![
+            GeneratedFile {
+                path: "BUILD.bazel".to_string(),
+                content: self.emit_build_bazel(module),
+            },
+            GeneratedFile {
+                path: root_file.to_string(),
+                content: self.emit_source(module),
+            },
+        ];
+
+        if self.mode == RattleEmissionMode::PlainRattle {
+            files.push(GeneratedFile {
+                path: "specs/Lib.antt".to_string(),
+                content: self.emit_specs_lib_antt(module),
+            });
+            files.push(GeneratedFile {
+                path: "proofs/Lib.antt".to_string(),
+                content: self.emit_proofs_lib_antt(),
+            });
+        }
+        Ok(files)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rb_ir::{FunctionContracts, FunctionId, Parameter, ReceiverKind, Type, ValueId};
+
+    #[test]
+    fn generates_rattle_bazel_and_rt_source() {
+        let mut module = Module {
+            name: "allocator".to_string(),
+            no_std: true,
+            ..Default::default()
+        };
+        module.functions.push(Function {
+            id: FunctionId(0),
+            visibility: Visibility::Public,
+            name: "align_up".to_string(),
+            generics: vec![],
+            receiver: ReceiverKind::None,
+            is_unsafe: false,
+            is_const: false,
+            parameters: vec![
+                Parameter { id: ValueId(0), name: "addr".to_string(), mutable: false, ty: Type::u64() },
+                Parameter { id: ValueId(1), name: "align".to_string(), mutable: false, ty: Type::u64() },
+            ],
+            return_type: Type::u64(),
+            contracts: FunctionContracts::default(),
+            body: vec![Stmt::TailExpr(Expr::Binary {
+                op: BinaryOperator::Add,
+                left: Box::new(Expr::Var("addr".to_string())),
+                right: Box::new(Expr::Var("align".to_string())),
+                overflow: OverflowBehavior::Wrapping,
+            })],
+            low_ir: None,
+        });
+
+        let backend = RattleBackend::new(RattleEmissionMode::PlainRattle);
+        let files = backend.generate(&module).unwrap();
+        assert_eq!(files.len(), 4);
+        assert!(files[0].content.contains("rattle_library"));
+        assert!(files[1].content.contains("wrapping_add"));
+    }
+}

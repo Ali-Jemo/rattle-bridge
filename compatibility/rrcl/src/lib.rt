@@ -1,0 +1,44 @@
+// Rattle Rust Compatibility Library (RRCL) v0.2.0
+// Native Rattle implementations for Rust `no_std` patterns lowered by RattleBridge.
+
+#![dialect(Rust)]
+
+/// Portable little-endian readers for structs lowered from Rust `#[repr(packed)]`.
+pub fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    (bytes[offset] as u16) | ((bytes[offset + 1] as u16) << 8)
+}
+
+pub fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    (bytes[offset] as u32)
+        | ((bytes[offset + 1] as u32) << 8)
+        | ((bytes[offset + 2] as u32) << 16)
+        | ((bytes[offset + 3] as u32) << 24)
+}
+
+pub fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    let lo = read_u32_le(bytes, offset) as u64;
+    let hi = read_u32_le(bytes, offset + 4) as u64;
+    lo | (hi << 32)
+}
+
+/// Safe wrapping kernel alignment helpers matching common Rust OS patterns.
+pub fn align_up_pow2(addr: u64, align: u64) -> u64 {
+    let mask = align.wrapping_sub(1);
+    addr.wrapping_add(mask) & !mask
+}
+
+pub fn align_down_pow2(addr: u64, align: u64) -> u64 {
+    let mask = align.wrapping_sub(1);
+    addr & !mask
+}
+
+/// Container placeholder for Rust `static mut` values lowered by `StaticMutLoweringPass`.
+pub struct SyncCell<T> {
+    pub value: T,
+}
+
+impl<T> SyncCell<T> {
+    pub const fn new(value: T) -> Self {
+        Self { value }
+    }
+}

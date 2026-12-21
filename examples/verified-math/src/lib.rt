@@ -1,0 +1,60 @@
+// Example verified Anthropic Rattle (.rt) module with `impl Model`, methods, contracts, and `prove!`.
+//
+// Test Direction B (Rattle -> RBIR -> Pure #![no_std] Rust compiled directly by `rustc`):
+//   cargo run --bin rbridge -- convert examples/verified-math/src/lib.rt --to rust --out /tmp/out-rust
+
+#[derive(Drop)]
+pub struct BoundedRing {
+    pub head: usize,
+    pub tail: usize,
+    pub capacity: usize,
+    ghost valid_indices: { (head < capacity) × (tail < capacity) },
+}
+
+impl Model for BoundedRing {
+    ghost Value = { ℕ };
+    ghost BoundedRing = { λ h t c. h };
+}
+
+impl BoundedRing {
+    #[total]
+    pub fn is_empty(&self) -> bool {
+        self.head == self.tail
+    }
+
+    #[total]
+    pub fn next_head(&self) -> usize
+        requires { self.now.head < self.now.capacity }
+        ensures { result < self.now.capacity }
+    {
+        prove! { self.capacity > 0 };
+        let candidate = self.head + 1;
+        if candidate == self.capacity {
+            0
+        } else {
+            candidate
+        }
+    }
+}
+
+#[total]
+pub fn saturating_sub_u64(a: u64, b: u64) -> u64
+    ensures { result <= a }
+{
+    if a < b {
+        0
+    } else {
+        a - b
+    }
+}
+
+#[total]
+pub fn classify_status(code: u32) -> u32
+    ensures { result <= 2 }
+{
+    match code {
+        0 => 0,
+        1 | 2 => 1,
+        _ => 2,
+    }
+}

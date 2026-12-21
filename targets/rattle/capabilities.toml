@@ -1,0 +1,70 @@
+# Verified Target Capability Profile for Anthropic's Rattle (anthropics/rattle)
+# Source: Official repository README.md, rattle/docs/GUIDE.md, rattle/docs/REFERENCE.md,
+#         and rattle/tests/dialect/README.md (Apache-2.0 research preview, Dec 2026).
+
+[language]
+name = "rattle"
+source_extension = "rt"
+rust_dialect_extension = "rs"
+build_system = "bazel"
+proof_assistant = "antt"
+internal_ir = "mir"
+
+[platform]
+target = "x86_64-linux"
+freestanding_supported = false
+glibc_required = false
+solana_official = false
+
+[features]
+generics = "native"
+traits = "native"
+enums = "native"
+closures = "native"
+references = "native"
+pattern_matching = "native"
+async_await = "native"
+simd = "native"
+rust_dialect = "native"
+contracts_requires_ensures = "native"
+ghost_fields = "native"
+inline_asm_fn = "native"
+
+# Features explicitly absent in Rattle (require lowering or unsupported error)
+static_mut = "lowering"
+union_types = "lowering"
+repr_packed = "lowering"
+repr_c_enum = "lowering"
+asm_macro = "unsupported"
+core_arch = "lowering"
+include_bytes = "lowering"
+proc_macros = "aot_expand"
+build_scripts = "aot_expand"
+custom_dst_unsized = "unsupported"
+
+[memory]
+default_type_linearity = "linear"
+rust_dialect_implicit_drop = true
+heap = "native"
+stack = "native"
+raw_pointers = "native_manual_proof"
+panics_abort = true
+unwinding = false
+
+[numeric]
+u8 = "native"
+u16 = "native"
+u32 = "native"
+u64 = "native"
+u128 = "native"
+i8 = "native"
+i16 = "native"
+i32 = "native"
+i64 = "native"
+i128 = "native"
+usize = "native"
+isize = "native"
+f32 = "native"
+f64 = "native"
+default_overflow_plain_rattle = "proof_obligation"
+default_overflow_rust_dialect = "panic"

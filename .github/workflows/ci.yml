@@ -1,0 +1,47 @@
+name: RattleBridge CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run full workspace unit & E2E tests
+        run: cargo test --workspace --verbose
+
+      - name: Smoke-test rbridge audit & inspect
+        run: |
+          cargo run --bin rbridge -- audit examples/kernel-allocator/src/lib.rs --caps targets/rattle/capabilities.toml
+          cargo run --bin rbridge -- inspect examples/kernel-allocator/src/lib.rs
+
+      - name: Smoke-test Direction A (Multi-file Rust Cargo project -> Native Rattle + Bazel)
+        run: |
+          cargo run --bin rbridge -- convert-project examples/kernel-subsystem --to rattle --dialect plain --lower-try --out /tmp/out-rattle-proj
+          test -f /tmp/out-rattle-proj/BUILD.bazel
+          test -f /tmp/out-rattle-proj/MODULE.bazel
+          test -f /tmp/out-rattle-proj/src/lib.rt
+          test -f /tmp/out-rattle-proj/src/bitmap.rt
+          test -f /tmp/out-rattle-proj/src/gdt.rt
+          test -f /tmp/out-rattle-proj/specs/Lib.antt
+          test -f /tmp/out-rattle-proj/proofs/Lib.antt
+
+      - name: Smoke-test Direction B (Verified Rattle .rt -> Pure #![no_std] Rust compiled by rustc)
+        run: |
+          cargo run --bin rbridge -- convert examples/verified-math/src/lib.rt --to rust --out /tmp/out-kernel-rust
+          rustc --crate-type lib --edition 2021 /tmp/out-kernel-rust/src/lib.rs -o /tmp/libverified_math.rlib
+
+      - name: Smoke-test content-addressed cache hit/miss
+        run: |
+          cargo run --bin rbridge -- convert examples/kernel-allocator/src/lib.rs --to rattle --cache /tmp/rb-cache --out /tmp/out-cached-1
+          cargo run --bin rbridge -- convert examples/kernel-allocator/src/lib.rs --to rattle --cache /tmp/rb-cache --out /tmp/out-cached-2
+          cargo run --bin rbridge -- cache-stats /tmp/rb-cache
