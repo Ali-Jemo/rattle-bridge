@@ -1,4 +1,4 @@
-# RattleBridge (`rbridge`) v0.4.0
+# RattleBridge (`rbridge`) v0.5.0
 
 **Unified Bidirectional Language Infrastructure between Rust (`#![no_std]` / OS Kernels) and Anthropic's Rattle (`anthropics/rattle`).**
 
@@ -10,7 +10,7 @@ RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure wi
 
 ---
 
-## Workspace Crates (`v0.4.0` — 11 Crates, 0 External Dependencies)
+## Workspace Crates (`v0.5.0` — 11 Crates, 0 External Dependencies)
 
 | Crate / Folder | Responsibility |
 |---|---|
@@ -18,11 +18,11 @@ RattleBridge is a compile-time, two-level IR (`RBIR`) compiler infrastructure wi
 | `crates/rb-core` | `Frontend`, `Backend`, `CompilerPass`, `CompilerPipeline`, `TargetCapabilities` TOML parser, `Diagnostic`, `CompatibilityReport` |
 | `crates/rb-rust-frontend` | Recursive-descent `#![no_std]` Rust OS kernel lexer & parser (stress-tested on real ZiqaFS & ZiqaKernel Capability modules) |
 | `crates/rb-rattle-frontend` | Native `.rt` Rattle parser (`#[total]`, `requires`/`ensures`, `ghost` fields/members, `impl Model`, `prove!`) |
-| `crates/rb-lowering` | `PackedStruct` (LE read+write), `Union` (LE read+write), `StaticMut`, `TryOperator`, `IfLetLowering`, `Monomorphization`, `IncludeBytes`, `ConstantFolding`, `ContractSynthesis`, `TypeNormalization`, `OverflowPolicy`, `Ownership`, `DCE`, `ContentAddressedCache` |
+| `crates/rb-lowering` | `PackedStruct` (LE read+write), `Union` (LE read+write), `StaticMut`, `TryOperator`, `IfLetLowering`, `Monomorphization`, `IncludeBytes`, `ConstantFolding`, `TypeResolution`, `ContractSynthesis`, `TypeNormalization`, `OverflowPolicy`, `Ownership`, `DCE`, `ContentAddressedCache` |
 | `crates/rb-backend-rattle` | Native Anthropic Rattle generator (`BUILD.bazel`, `src/*.rt`, `specs/Lib.antt`, `proofs/Lib.antt`, `proofs/Invariants.antt`) |
 | `crates/rb-backend-rust` | Pure `#![no_std]` Rust generator erasing Rattle ghost/proof layers for Ring-0 kernel integration |
 | `crates/rb-cargo` | Multi-file Cargo project converter (`Cargo.toml` parser, recursive `mod` tree resolution, AOT macro expansion hook) |
-| `crates/rb-verifier` | Deterministic RBIR interpreter & Differential Execution Equivalence Engine (`rbridge verify`) |
+| `crates/rb-verifier` | Bidirectional RBIR interpreter (`Rust <-> Rattle`) supporting scalars, structs, arrays, tuples & `impl` methods (`rbridge verify`) |
 | `crates/rattle-core-rs` | Zero-cost `#![no_std]` Rust runtime (`Slot<T>`, `Seen<T>`, `MaybeNan<T>`, `Simd<T, N>`) |
 | `crates/rb-cli` | `rbridge` CLI (`convert`, `convert-project`, `verify`, `inspect`, `audit`, `init`, `cache-stats`) |
 | `lab/` | Interactive Browser Compiler Lab (`index.html`, `engine.js`, 24-test `test_suite.js`, GitHub Pages workflow) |
@@ -39,8 +39,9 @@ cargo test --workspace
 # Run the 24-test Lab verification & differential suite (Node.js)
 node lab/test_suite.js
 
-# Run Differential Execution Equivalence Verification on ZiqaKernel patterns
+# Run Bidirectional Differential Execution Equivalence Verification (Rust -> Rattle & Rattle -> Rust)
 cargo run --bin rbridge -- verify examples/ziqa-kernel-patterns/src/lib.rs
+cargo run --bin rbridge -- verify examples/verified-math/src/lib.rt
 
 # Convert ZiqaKernel patterns -> Native Rattle with IfLet lowering + Monomorphization + Contract synthesis
 cargo run --bin rbridge -- convert examples/ziqa-kernel-patterns/src/lib.rs \

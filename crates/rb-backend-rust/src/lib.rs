@@ -671,7 +671,7 @@ mod tests {
         assert!(src.contains("#![no_std]"));
         assert!(src.contains("#[derive(Debug)]"));
         assert!(!src.contains("#[derive(Drop"));
-        assert!(!src.contains("impl Model for Ring"));
+        assert!(!src.contains("impl Model for Ring {"));
         assert!(src.contains("[rattle-erased impl Model for Ring]"));
     }
 }

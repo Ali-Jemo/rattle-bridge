@@ -1,4 +1,4 @@
-//! `rbridge` — RattleBridge v0.4.0 Command-Line Interface
+//! `rbridge` — RattleBridge v0.5.0 Command-Line Interface
 //!
 //! Commands:
 //! - `rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize] [--fold-consts] [--synth-contracts] [--cache <dir>]`
@@ -21,17 +21,17 @@ use rb_lowering::{
     audit_module, ConstantFoldingPass, ContentAddressedCache, ContractSynthesisPass,
     DeadCodeEliminationPass, IfLetLoweringPass, IncludeBytesMaterializerPass, MonomorphizationPass,
     OverflowPolicyPass, OwnershipLoweringPass, PackedStructLoweringPass, StaticMutLoweringPass,
-    TargetKind, TryOperatorLoweringPass, TypeNormalizationPass, UnionLoweringPass,
+    TargetKind, TryOperatorLoweringPass, TypeNormalizationPass, TypeResolutionPass, UnionLoweringPass,
 };
 use rb_rattle_frontend::RattleFrontend;
 use rb_rust_frontend::RustFrontend;
-use rb_verifier::differential_verify_rust_to_rattle;
+use rb_verifier::{differential_verify_rattle_to_rust, differential_verify_rust_to_rattle};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-const RBRIDGE_VERSION: &str = "0.4.0";
+const RBRIDGE_VERSION: &str = "0.5.0";
 
 fn print_usage() {
     eprintln!(
@@ -39,7 +39,7 @@ fn print_usage() {
          USAGE:\n\
          \x20 rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize] [--fold-consts] [--synth-contracts] [--cache <dir>]\n\
          \x20 rbridge convert-project <cargo_dir>       [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize]\n\
-         \x20 rbridge verify          <file.rs>         (Run Differential Execution Equivalence Verifier)\n\
+         \x20 rbridge verify          <file.rs|file.rt> (Run Bidirectional Differential Execution Verifier)\n\
          \x20 rbridge inspect         <file.rs|file.rt>\n\
          \x20 rbridge audit           <file.rs|file.rt> [--caps <capabilities.toml>]\n\
          \x20 rbridge init            <dir>\n\
@@ -106,7 +106,12 @@ fn cmd_verify(path: &Path) -> BridgeResult<()> {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("module");
-    let report = differential_verify_rust_to_rattle(mod_name, &source)?;
+    let is_rattle = matches!(path.extension().and_then(|e| e.to_str()), Some("rt") | Some("rattle"));
+    let report = if is_rattle {
+        differential_verify_rattle_to_rust(mod_name, &source)?
+    } else {
+        differential_verify_rust_to_rattle(mod_name, &source)?
+    };
     println!("{}", report.format_summary());
     if report.mismatches > 0 {
         return Err(BridgeError::new(format!(
@@ -193,6 +198,7 @@ fn cmd_convert(path: &Path, flags: &ConvertFlags) -> BridgeResult<()> {
     let mut pipeline = CompilerPipeline::new(frontend, backend);
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     pipeline.add_pass(Box::new(IncludeBytesMaterializerPass::new(base_dir)));
+    pipeline.add_pass(Box::new(TypeResolutionPass));
     if flags.target == "rattle" && flags.lower_packed {
         pipeline.add_pass(Box::new(PackedStructLoweringPass));
     }

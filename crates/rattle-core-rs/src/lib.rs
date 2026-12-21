@@ -84,7 +84,9 @@ impl<T> MaybeNan<T> {
     pub const fn new(value: T) -> Self {
         Self(value)
     }
+}
 
+impl<T: Copy> MaybeNan<T> {
     #[inline]
     pub const fn into_inner(self) -> T {
         self.0

@@ -16,8 +16,10 @@ jobs:
       - name: Run Interactive Lab 24-test deterministic + differential verification suite (Node.js)
         run: node lab/test_suite.js
 
-      - name: Install Rust stable toolchain
+      - name: Install Rust stable toolchain (with bare-metal x86_64-unknown-none target)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
 
       - name: Run full workspace unit & E2E tests (11 crates)
         run: cargo test --workspace --verbose
@@ -27,6 +29,7 @@ jobs:
           cargo run --bin rbridge -- verify examples/kernel-allocator/src/lib.rs
           cargo run --bin rbridge -- verify examples/capability-kernel/src/lib.rs
           cargo run --bin rbridge -- verify examples/ziqa-kernel-patterns/src/lib.rs
+          cargo run --bin rbridge -- verify examples/verified-math/src/lib.rt
 
       - name: Smoke-test rbridge audit, IfLet lowering, Monomorphization & contract synthesis
         run: |
@@ -48,10 +51,11 @@ jobs:
           test -f /tmp/out-rattle-proj/specs/Lib.antt
           test -f /tmp/out-rattle-proj/proofs/Lib.antt
 
-      - name: Smoke-test Direction B (Verified Rattle .rt -> Pure #![no_std] Rust compiled by rustc)
+      - name: Smoke-test Direction B (Verified Rattle .rt -> Pure #![no_std] Rust compiled for Ring-0 x86_64-unknown-none)
         run: |
           cargo run --bin rbridge -- convert examples/verified-math/src/lib.rt --to rust --out /tmp/out-kernel-rust
           rustc --crate-type lib --edition 2021 /tmp/out-kernel-rust/src/lib.rs -o /tmp/libverified_math.rlib
+          rustc --target x86_64-unknown-none --crate-type lib --edition 2021 /tmp/out-kernel-rust/src/lib.rs -o /tmp/libverified_math_baremetal.rlib
 
       - name: Smoke-test content-addressed cache hit/miss
         run: |

@@ -1,4 +1,4 @@
-//! Semantic Lowering, Optimization, Monomorphization, Contract Synthesis & Cache Passes (`rb-lowering`) v0.4.0
+//! Semantic Lowering, Type Resolution, Optimization, Monomorphization, Contract Synthesis & Cache Passes (`rb-lowering`) v0.5.0
 //!
 //! Operates purely on unified RBIR (`rb_ir::Module`):
 //! 1. `TypeNormalizationPass`: Rust <-> Rattle Drop linearity & enum repr normalization.
@@ -156,6 +156,273 @@ fn build_le_writer_method(
     };
     func.low_ir = Some(lower_to_low_ir(&func));
     Some(func)
+}
+
+
+// ============================================================================
+// 0. Type Resolution Pass (v0.5.0 — Recursive Type Alias Canonicalization)
+// ============================================================================
+
+/// Resolves `type Alias = Target;` definitions recursively across all struct fields,
+/// union fields, enum variants, constants, statics, traits, impl blocks, function
+/// signatures, `let` annotations, casts, closures, and turbofish type arguments.
+///
+/// Running this pass before `PackedStructLoweringPass`, `UnionLoweringPass`,
+/// `MonomorphizationPass`, and `rb-verifier` ensures byte-size calculations and
+/// scalar/composite type checks operate on canonical underlying types.
+pub struct TypeResolutionPass;
+
+impl TypeResolutionPass {
+    fn resolve_type(
+        ty: &mut Type,
+        aliases: &HashMap<String, Type>,
+        depth: usize,
+        resolved_count: &mut usize,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        match ty {
+            Type::Named(name) => {
+                if let Some(target) = aliases.get(name.as_str()) {
+                    *ty = target.clone();
+                    *resolved_count += 1;
+                    Self::resolve_type(ty, aliases, depth + 1, resolved_count);
+                }
+            }
+            Type::Array { element, .. } | Type::Slice { element } => {
+                Self::resolve_type(element, aliases, depth + 1, resolved_count);
+            }
+            Type::Tuple(elems) => {
+                for e in elems {
+                    Self::resolve_type(e, aliases, depth + 1, resolved_count);
+                }
+            }
+            Type::Reference { target, .. } | Type::Pointer { target, .. } => {
+                Self::resolve_type(target, aliases, depth + 1, resolved_count);
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_expr(expr: &mut Expr, aliases: &HashMap<String, Type>, count: &mut usize) {
+        match expr {
+            Expr::Binary { left, right, .. } => {
+                Self::resolve_expr(left, aliases, count);
+                Self::resolve_expr(right, aliases, count);
+            }
+            Expr::Unary { operand, .. } | Expr::Try(operand) => {
+                Self::resolve_expr(operand, aliases, count);
+            }
+            Expr::Cast { expr, ty } => {
+                Self::resolve_expr(expr, aliases, count);
+                Self::resolve_type(ty, aliases, 0, count);
+            }
+            Expr::Range { start, end, .. } => {
+                if let Some(s) = start { Self::resolve_expr(s, aliases, count); }
+                if let Some(e) = end { Self::resolve_expr(e, aliases, count); }
+            }
+            Expr::Closure { params, body } => {
+                for (_, pty) in params {
+                    if let Some(t) = pty {
+                        Self::resolve_type(t, aliases, 0, count);
+                    }
+                }
+                Self::resolve_expr(body, aliases, count);
+            }
+            Expr::Call { type_args, args, .. } => {
+                for ta in type_args {
+                    Self::resolve_type(ta, aliases, 0, count);
+                }
+                for a in args {
+                    Self::resolve_expr(a, aliases, count);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                Self::resolve_expr(receiver, aliases, count);
+                for a in args {
+                    Self::resolve_expr(a, aliases, count);
+                }
+            }
+            Expr::Field { base, .. } => Self::resolve_expr(base, aliases, count),
+            Expr::Index { base, index } => {
+                Self::resolve_expr(base, aliases, count);
+                Self::resolve_expr(index, aliases, count);
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, v) in fields {
+                    Self::resolve_expr(v, aliases, count);
+                }
+            }
+            Expr::ArrayInit(items) | Expr::Tuple(items) => {
+                for i in items {
+                    Self::resolve_expr(i, aliases, count);
+                }
+            }
+            Expr::ArrayRepeat { value, .. } => Self::resolve_expr(value, aliases, count),
+            Expr::If { condition, then_branch, else_branch } => {
+                Self::resolve_expr(condition, aliases, count);
+                Self::resolve_stmts(then_branch, aliases, count);
+                if let Some(eb) = else_branch {
+                    Self::resolve_stmts(eb, aliases, count);
+                }
+            }
+            Expr::Match { scrutinee, arms } => {
+                Self::resolve_expr(scrutinee, aliases, count);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        Self::resolve_expr(g, aliases, count);
+                    }
+                    Self::resolve_stmts(&mut arm.body, aliases, count);
+                }
+            }
+            Expr::Block(stmts) => Self::resolve_stmts(stmts, aliases, count),
+            _ => {}
+        }
+    }
+
+    fn resolve_stmts(stmts: &mut [Stmt], aliases: &HashMap<String, Type>, count: &mut usize) {
+        for s in stmts {
+            match s {
+                Stmt::Let { ty, value, .. } => {
+                    if let Some(t) = ty {
+                        Self::resolve_type(t, aliases, 0, count);
+                    }
+                    Self::resolve_expr(value, aliases, count);
+                }
+                Stmt::Assign { target, value } | Stmt::CompoundAssign { target, value, .. } => {
+                    Self::resolve_expr(target, aliases, count);
+                    Self::resolve_expr(value, aliases, count);
+                }
+                Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::TailExpr(e) => {
+                    Self::resolve_expr(e, aliases, count);
+                }
+                Stmt::If { condition, then_branch, else_branch } => {
+                    Self::resolve_expr(condition, aliases, count);
+                    Self::resolve_stmts(then_branch, aliases, count);
+                    if let Some(eb) = else_branch {
+                        Self::resolve_stmts(eb, aliases, count);
+                    }
+                }
+                Stmt::IfLet { expr, then_branch, else_branch, .. } => {
+                    Self::resolve_expr(expr, aliases, count);
+                    Self::resolve_stmts(then_branch, aliases, count);
+                    if let Some(eb) = else_branch {
+                        Self::resolve_stmts(eb, aliases, count);
+                    }
+                }
+                Stmt::Match { scrutinee, arms } => {
+                    Self::resolve_expr(scrutinee, aliases, count);
+                    for arm in arms {
+                        if let Some(g) = &mut arm.guard {
+                            Self::resolve_expr(g, aliases, count);
+                        }
+                        Self::resolve_stmts(&mut arm.body, aliases, count);
+                    }
+                }
+                Stmt::While { condition, body } => {
+                    Self::resolve_expr(condition, aliases, count);
+                    Self::resolve_stmts(body, aliases, count);
+                }
+                Stmt::WhileLet { expr, body, .. } => {
+                    Self::resolve_expr(expr, aliases, count);
+                    Self::resolve_stmts(body, aliases, count);
+                }
+                Stmt::For { iter, body, .. } => {
+                    Self::resolve_expr(iter, aliases, count);
+                    Self::resolve_stmts(body, aliases, count);
+                }
+                Stmt::Loop { body } => Self::resolve_stmts(body, aliases, count),
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_fn(func: &mut Function, aliases: &HashMap<String, Type>, count: &mut usize) {
+        for p in &mut func.parameters {
+            Self::resolve_type(&mut p.ty, aliases, 0, count);
+        }
+        Self::resolve_type(&mut func.return_type, aliases, 0, count);
+        Self::resolve_stmts(&mut func.body, aliases, count);
+    }
+}
+
+impl CompilerPass for TypeResolutionPass {
+    fn name(&self) -> &str {
+        "type-resolution"
+    }
+
+    fn run(&self, module: &mut Module) -> BridgeResult<Vec<Diagnostic>> {
+        if module.type_aliases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let aliases: HashMap<String, Type> = module
+            .type_aliases
+            .iter()
+            .map(|a| (a.name.clone(), a.target.clone()))
+            .collect();
+
+        let mut count = 0usize;
+
+        for alias in &mut module.type_aliases {
+            Self::resolve_type(&mut alias.target, &aliases, 0, &mut count);
+        }
+        for s in &mut module.structs {
+            for f in &mut s.fields {
+                Self::resolve_type(&mut f.ty, &aliases, 0, &mut count);
+            }
+        }
+        for u in &mut module.unions {
+            for f in &mut u.fields {
+                Self::resolve_type(&mut f.ty, &aliases, 0, &mut count);
+            }
+        }
+        for e in &mut module.enums {
+            for v in &mut e.variants {
+                for t in &mut v.fields {
+                    Self::resolve_type(t, &aliases, 0, &mut count);
+                }
+            }
+        }
+        for c in &mut module.consts {
+            Self::resolve_type(&mut c.ty, &aliases, 0, &mut count);
+            Self::resolve_expr(&mut c.value, &aliases, &mut count);
+        }
+        for st in &mut module.statics {
+            Self::resolve_type(&mut st.ty, &aliases, 0, &mut count);
+            Self::resolve_expr(&mut st.value, &aliases, &mut count);
+        }
+        for tr in &mut module.traits {
+            for m in &mut tr.methods {
+                for p in &mut m.parameters {
+                    Self::resolve_type(&mut p.ty, &aliases, 0, &mut count);
+                }
+                Self::resolve_type(&mut m.return_type, &aliases, 0, &mut count);
+            }
+        }
+        for imp in &mut module.impls {
+            for m in &mut imp.methods {
+                Self::resolve_fn(m, &aliases, &mut count);
+            }
+        }
+        for func in &mut module.functions {
+            Self::resolve_fn(func, &aliases, &mut count);
+        }
+
+        let mut diags = Vec::new();
+        if count > 0 {
+            diags.push(Diagnostic {
+                level: DiagnosticLevel::Info,
+                feature: "type_alias_resolution".to_string(),
+                strategy: TranslationStrategy::SemanticLowering,
+                message: format!(
+                    "resolved {count} type alias reference(s) across {} alias definition(s)",
+                    module.type_aliases.len()
+                ),
+            });
+        }
+        Ok(diags)
+    }
 }
 
 // ============================================================================
@@ -1192,8 +1459,8 @@ impl IncludeBytesMaterializerPass {
     fn materialize_expr(&self, expr: &mut Expr, diags: &mut Vec<Diagnostic>) -> BridgeResult<()> {
         match expr {
             Expr::MacroCall { name, raw_args } if name == "include_bytes" || name == "include_str" => {
-                let rel = raw_args.trim().trim_matches('"');
-                let target = self.base_dir.join(rel);
+                let rel = raw_args.trim().trim_matches('"').to_string();
+                let target = self.base_dir.join(&rel);
                 if name == "include_bytes" {
                     let bytes = fs::read(&target).map_err(|e| {
                         BridgeError::new(format!("include_bytes! failed to read {}: {e}", target.display()))
@@ -2178,5 +2445,78 @@ mod tests {
         let diags = MonomorphizationPass.run(&mut module).unwrap();
         assert_eq!(diags.len(), 1);
         assert!(module.functions.iter().any(|f| f.name == "id_u64" && f.return_type == Type::u64()));
+    }
+
+    #[test]
+    fn resolves_chained_type_aliases_before_packed_struct_lowering() {
+        use rb_ir::TypeAliasDef;
+        let mut module = Module { name: "ziqa_aliases".to_string(), ..Default::default() };
+        module.type_aliases.push(TypeAliasDef {
+            visibility: Visibility::Public,
+            name: "BlockNum".to_string(),
+            generics: vec![],
+            target: Type::u32(),
+        });
+        module.type_aliases.push(TypeAliasDef {
+            visibility: Visibility::Public,
+            name: "InodeBlock".to_string(),
+            generics: vec![],
+            target: Type::Named("BlockNum".to_string()),
+        });
+        module.structs.push(StructDef {
+            id: TypeId(0),
+            visibility: Visibility::Public,
+            name: "PackedHeader".to_string(),
+            generics: vec![],
+            repr: ReprKind::Packed,
+            derives: vec!["Copy".to_string()],
+            is_tuple: false,
+            fields: vec![
+                FieldDef {
+                    visibility: Visibility::Public,
+                    name: "block".to_string(),
+                    ty: Type::Named("InodeBlock".to_string()),
+                },
+                FieldDef {
+                    visibility: Visibility::Public,
+                    name: "flags".to_string(),
+                    ty: Type::u16(),
+                },
+            ],
+            ghost_fields: vec![],
+        });
+        module.functions.push(Function {
+            id: FunctionId(0),
+            visibility: Visibility::Public,
+            name: "next_block".to_string(),
+            generics: vec![],
+            receiver: ReceiverKind::None,
+            is_unsafe: false,
+            is_const: false,
+            is_extern_c: false,
+            parameters: vec![Parameter {
+                id: ValueId(0),
+                name: "b".to_string(),
+                mutable: false,
+                ty: Type::Named("InodeBlock".to_string()),
+            }],
+            return_type: Type::Named("BlockNum".to_string()),
+            contracts: FunctionContracts::default(),
+            body: vec![Stmt::TailExpr(Expr::Var("b".to_string()))],
+            low_ir: None,
+        });
+
+        let diags = TypeResolutionPass.run(&mut module).unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(module.structs[0].fields[0].ty, Type::u32());
+        assert_eq!(module.functions[0].parameters[0].ty, Type::u32());
+        assert_eq!(module.functions[0].return_type, Type::u32());
+
+        // Now PackedStructLoweringPass can compute exact 6-byte size (4 + 2)!
+        PackedStructLoweringPass.run(&mut module).unwrap();
+        assert_eq!(
+            module.structs[0].fields[0].ty,
+            Type::Array { element: Box::new(Type::u8()), length: 6 }
+        );
     }
 }

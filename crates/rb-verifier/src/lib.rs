@@ -1,19 +1,23 @@
-//! Deterministic RBIR Evaluator & Differential Verification Engine (`rb-verifier`) v0.4.0
+//! Deterministic RBIR Evaluator & Bidirectional Differential Verification Engine (`rb-verifier`) v0.5.0
 //!
-//! Proves semantic equivalence between Original Rust and Translated Rattle (and vice versa)
-//! by executing BOTH the source RBIR and the re-parsed generated target RBIR over concrete
-//! boundary test vectors and asserting zero semantic mismatches (`Output A == Output B`).
+//! Proves semantic equivalence in BOTH directions:
+//! - Direction A (`differential_verify_rust_to_rattle`): Original Rust RBIR == Re-parsed Rattle RBIR
+//! - Direction B (`differential_verify_rattle_to_rust`): Original Rattle RBIR == Re-parsed `#![no_std]` Rust RBIR
+//!
+//! Supports scalars (`u64`, `i64`, `bool`, `()`), composite `struct`s, fixed-size arrays,
+//! tuples, field/index access & mutation, and `impl` methods (`&self` / `self`).
 
 use rb_backend_rattle::{RattleBackend, RattleEmissionMode};
+use rb_backend_rust::RustBackend;
 use rb_core::{Backend, BridgeError, BridgeResult, CompilerPass, Frontend};
 use rb_ir::{
-    BinaryOperator, Expr, Literal, Module, OverflowBehavior, Pattern, ReceiverKind, Stmt, Type,
-    UnaryOperator,
+    BinaryOperator, Expr, Literal, Module, OverflowBehavior, Pattern, ReceiverKind, Stmt,
+    StructDef, Type, UnaryOperator,
 };
 use rb_lowering::{
     ConstantFoldingPass, IfLetLoweringPass, MonomorphizationPass, OverflowPolicyPass,
     OwnershipLoweringPass, PackedStructLoweringPass, StaticMutLoweringPass, TargetKind,
-    TryOperatorLoweringPass, TypeNormalizationPass, UnionLoweringPass,
+    TryOperatorLoweringPass, TypeNormalizationPass, TypeResolutionPass, UnionLoweringPass,
 };
 use rb_rattle_frontend::RattleFrontend;
 use rb_rust_frontend::RustFrontend;
@@ -30,6 +34,9 @@ pub enum EvalValue {
     Int(i64),
     Bool(bool),
     Unit,
+    Struct(String, Vec<(String, EvalValue)>),
+    Array(Vec<EvalValue>),
+    Tuple(Vec<EvalValue>),
     Panic(String),
 }
 
@@ -40,6 +47,18 @@ impl fmt::Display for EvalValue {
             EvalValue::Int(v) => write!(f, "{v}"),
             EvalValue::Bool(b) => write!(f, "{b}"),
             EvalValue::Unit => write!(f, "()"),
+            EvalValue::Struct(name, fields) => {
+                let parts: Vec<String> = fields.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+                write!(f, "{name} {{ {} }}", parts.join(", "))
+            }
+            EvalValue::Array(items) => {
+                let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+                write!(f, "[{}]", parts.join(", "))
+            }
+            EvalValue::Tuple(items) => {
+                let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+                write!(f, "({})", parts.join(", "))
+            }
             EvalValue::Panic(msg) => write!(f, "PANIC({msg})"),
         }
     }
@@ -122,21 +141,30 @@ impl<'a> Evaluator<'a> {
                 if wrap {
                     EvalValue::Uint(a.wrapping_add(b))
                 } else {
-                    EvalValue::Uint(a.checked_add(b).ok_or_else(|| EvalValue::Panic("add_overflow".to_string()))?)
+                    EvalValue::Uint(
+                        a.checked_add(b)
+                            .ok_or_else(|| EvalValue::Panic("add_overflow".to_string()))?,
+                    )
                 }
             }
             BinaryOperator::Subtract => {
                 if wrap {
                     EvalValue::Uint(a.wrapping_sub(b))
                 } else {
-                    EvalValue::Uint(a.checked_sub(b).ok_or_else(|| EvalValue::Panic("sub_underflow".to_string()))?)
+                    EvalValue::Uint(
+                        a.checked_sub(b)
+                            .ok_or_else(|| EvalValue::Panic("sub_underflow".to_string()))?,
+                    )
                 }
             }
             BinaryOperator::Multiply => {
                 if wrap {
                     EvalValue::Uint(a.wrapping_mul(b))
                 } else {
-                    EvalValue::Uint(a.checked_mul(b).ok_or_else(|| EvalValue::Panic("mul_overflow".to_string()))?)
+                    EvalValue::Uint(
+                        a.checked_mul(b)
+                            .ok_or_else(|| EvalValue::Panic("mul_overflow".to_string()))?,
+                    )
                 }
             }
             BinaryOperator::Divide => {
@@ -192,6 +220,39 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn eval_scalar_builtin_method(
+        recv: &EvalValue,
+        method: &str,
+        args: &[EvalValue],
+    ) -> Option<Result<EvalValue, EvalValue>> {
+        let a = Self::as_u64(recv).ok()?;
+        match method {
+            "wrapping_add" if args.len() == 1 => {
+                Some(Self::as_u64(&args[0]).map(|b| EvalValue::Uint(a.wrapping_add(b))))
+            }
+            "wrapping_sub" if args.len() == 1 => {
+                Some(Self::as_u64(&args[0]).map(|b| EvalValue::Uint(a.wrapping_sub(b))))
+            }
+            "wrapping_mul" if args.len() == 1 => {
+                Some(Self::as_u64(&args[0]).map(|b| EvalValue::Uint(a.wrapping_mul(b))))
+            }
+            "saturating_add" if args.len() == 1 => {
+                Some(Self::as_u64(&args[0]).map(|b| EvalValue::Uint(a.saturating_add(b))))
+            }
+            "saturating_sub" if args.len() == 1 => {
+                Some(Self::as_u64(&args[0]).map(|b| EvalValue::Uint(a.saturating_sub(b))))
+            }
+            "count_ones" if args.is_empty() => Some(Ok(EvalValue::Uint(a.count_ones() as u64))),
+            "leading_zeros" if args.is_empty() => {
+                Some(Ok(EvalValue::Uint(a.leading_zeros() as u64)))
+            }
+            "trailing_zeros" if args.is_empty() => {
+                Some(Ok(EvalValue::Uint(a.trailing_zeros() as u64)))
+            }
+            _ => None,
+        }
+    }
+
     fn eval_expr(&mut self, expr: &Expr, env: &HashMap<String, EvalValue>) -> Result<EvalValue, EvalValue> {
         self.tick()?;
         match expr {
@@ -232,12 +293,94 @@ impl<'a> Evaluator<'a> {
                 };
                 Ok(EvalValue::Uint(masked))
             }
+            Expr::StructInit { name, fields } => {
+                let mut evaluated = Vec::with_capacity(fields.len());
+                for (fname, fexpr) in fields {
+                    evaluated.push((fname.clone(), self.eval_expr(fexpr, env)?));
+                }
+                Ok(EvalValue::Struct(name.clone(), evaluated))
+            }
+            Expr::Field { base, field } => {
+                let bval = self.eval_expr(base, env)?;
+                match bval {
+                    EvalValue::Struct(ref sname, ref fields) => fields
+                        .iter()
+                        .find(|(k, _)| k == field)
+                        .map(|(_, v)| v.clone())
+                        .ok_or_else(|| EvalValue::Panic(format!("missing_field:{sname}.{field}"))),
+                    EvalValue::Tuple(ref items) => {
+                        let idx: usize = field
+                            .parse()
+                            .map_err(|_| EvalValue::Panic(format!("invalid_tuple_index:{field}")))?;
+                        items
+                            .get(idx)
+                            .cloned()
+                            .ok_or_else(|| EvalValue::Panic(format!("tuple_oob:{idx}")))
+                    }
+                    other => Err(EvalValue::Panic(format!(
+                        "field access `.{field}` on non-struct {other}"
+                    ))),
+                }
+            }
+            Expr::ArrayInit(items) => {
+                let mut evaluated = Vec::with_capacity(items.len());
+                for item in items {
+                    evaluated.push(self.eval_expr(item, env)?);
+                }
+                Ok(EvalValue::Array(evaluated))
+            }
+            Expr::ArrayRepeat { value, count } => {
+                let v = self.eval_expr(value, env)?;
+                Ok(EvalValue::Array(vec![v; *count]))
+            }
+            Expr::Tuple(items) => {
+                let mut evaluated = Vec::with_capacity(items.len());
+                for item in items {
+                    evaluated.push(self.eval_expr(item, env)?);
+                }
+                Ok(EvalValue::Tuple(evaluated))
+            }
+            Expr::Index { base, index } => {
+                let arr = self.eval_expr(base, env)?;
+                let idx = Self::as_u64(&self.eval_expr(index, env)?)? as usize;
+                match arr {
+                    EvalValue::Array(items) => items
+                        .get(idx)
+                        .cloned()
+                        .ok_or_else(|| EvalValue::Panic(format!("index_oob:{idx}"))),
+                    other => Err(EvalValue::Panic(format!("index on non-array {other}"))),
+                }
+            }
             Expr::Call { callee, args, .. } => {
                 let mut evaluated = Vec::new();
                 for a in args {
                     evaluated.push(self.eval_expr(a, env)?);
                 }
                 self.call_function(callee, &evaluated)
+            }
+            Expr::MethodCall { receiver, method, args } => {
+                let recv_val = self.eval_expr(receiver, env)?;
+                let mut evaluated = Vec::with_capacity(args.len());
+                for a in args {
+                    evaluated.push(self.eval_expr(a, env)?);
+                }
+                match &recv_val {
+                    EvalValue::Struct(sname, _) => {
+                        self.call_method(sname, method, &recv_val, &evaluated)
+                    }
+                    EvalValue::Array(items) if method == "len" && evaluated.is_empty() => {
+                        Ok(EvalValue::Uint(items.len() as u64))
+                    }
+                    _ => {
+                        if let Some(res) =
+                            Self::eval_scalar_builtin_method(&recv_val, method, &evaluated)
+                        {
+                            res
+                        } else {
+                            Err(EvalValue::Panic(format!("missing_method:{method}")))
+                        }
+                    }
+                }
             }
             Expr::If { condition, then_branch, else_branch } => {
                 let c = Self::as_bool(&self.eval_expr(condition, env)?)?;
@@ -295,6 +438,28 @@ impl<'a> Evaluator<'a> {
                 Stmt::Assign { target: Expr::Var(name), value } => {
                     let v = self.eval_expr(value, env)?;
                     env.insert(name.clone(), v);
+                }
+                Stmt::Assign { target: Expr::Field { base, field }, value } => {
+                    if let Expr::Var(var_name) = base.as_ref() {
+                        let v = self.eval_expr(value, env)?;
+                        if let Some(EvalValue::Struct(_, fields)) = env.get_mut(var_name) {
+                            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == field) {
+                                *slot = v;
+                            }
+                        }
+                    }
+                }
+                Stmt::Assign { target: Expr::Index { base, index }, value } => {
+                    if let Expr::Var(var_name) = base.as_ref() {
+                        let idx = Self::as_u64(&self.eval_expr(index, env)?)? as usize;
+                        let v = self.eval_expr(value, env)?;
+                        if let Some(EvalValue::Array(items)) = env.get_mut(var_name) {
+                            if idx >= items.len() {
+                                return Err(EvalValue::Panic(format!("index_oob:{idx}")));
+                            }
+                            items[idx] = v;
+                        }
+                    }
                 }
                 Stmt::CompoundAssign { target: Expr::Var(name), op, value, overflow } => {
                     let lhs = env
@@ -440,6 +605,33 @@ impl<'a> Evaluator<'a> {
             (_, v) => Ok(v),
         }
     }
+
+    fn call_method(
+        &mut self,
+        struct_name: &str,
+        method_name: &str,
+        self_val: &EvalValue,
+        args: &[EvalValue],
+    ) -> Result<EvalValue, EvalValue> {
+        let method = self
+            .module
+            .impls
+            .iter()
+            .filter(|imp| imp.target_type == struct_name)
+            .flat_map(|imp| imp.methods.iter())
+            .find(|m| m.name == method_name)
+            .ok_or_else(|| EvalValue::Panic(format!("missing_method:{struct_name}::{method_name}")))?;
+
+        let mut env = HashMap::new();
+        env.insert("self".to_string(), self_val.clone());
+        for (p, v) in method.parameters.iter().zip(args.iter()) {
+            env.insert(p.name.clone(), v.clone());
+        }
+        match self.eval_block(&method.body, &mut env)? {
+            (Flow::Return(v), _) => Ok(v),
+            (_, v) => Ok(v),
+        }
+    }
 }
 
 pub fn eval_function(module: &Module, fn_name: &str, args: &[EvalValue]) -> EvalValue {
@@ -449,8 +641,21 @@ pub fn eval_function(module: &Module, fn_name: &str, args: &[EvalValue]) -> Eval
     }
 }
 
+pub fn eval_method(
+    module: &Module,
+    struct_name: &str,
+    method_name: &str,
+    self_val: &EvalValue,
+    args: &[EvalValue],
+) -> EvalValue {
+    let mut ev = Evaluator::new(module);
+    match ev.call_method(struct_name, method_name, self_val, args) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
 // ============================================================================
-// Differential Verification Report & Driver (`rbridge verify`)
+// Differential Verification Report & Drivers (`rbridge verify`)
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -495,19 +700,49 @@ impl DifferentialReport {
     }
 }
 
+fn is_scalar_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Integer { signed: false, .. } | Type::Usize | Type::Bool
+    )
+}
+
 fn is_scalar_u64_fn(f: &rb_ir::Function) -> bool {
     if f.receiver != ReceiverKind::None || f.is_unsafe || !f.generics.is_empty() {
         return false;
     }
-    f.parameters.iter().all(|p| {
-        matches!(
-            p.ty,
-            Type::Integer { signed: false, .. } | Type::Usize | Type::Bool
-        )
-    }) && matches!(
-        f.return_type,
-        Type::Integer { signed: false, .. } | Type::Usize | Type::Bool
-    )
+    f.parameters.iter().all(|p| is_scalar_type(&p.ty)) && is_scalar_type(&f.return_type)
+}
+
+fn is_verifiable_impl_method(m: &rb_ir::Function) -> bool {
+    matches!(m.receiver, ReceiverKind::Ref | ReceiverKind::Value)
+        && !m.is_unsafe
+        && m.generics.is_empty()
+        && m.parameters.iter().all(|p| is_scalar_type(&p.ty))
+        && is_scalar_type(&m.return_type)
+}
+
+fn default_struct_vectors(s: &StructDef) -> Vec<EvalValue> {
+    if s.fields.is_empty() || !s.fields.iter().all(|f| is_scalar_type(&f.ty)) {
+        return Vec::new();
+    }
+    let presets: &[u64] = &[0, 1, 7];
+    let mut out = Vec::new();
+    for &seed in presets {
+        let mut fields = Vec::with_capacity(s.fields.len());
+        for (i, f) in s.fields.iter().enumerate() {
+            let val = if matches!(f.ty, Type::Bool) {
+                EvalValue::Bool(seed % 2 == 1)
+            } else if f.name.contains("cap") || f.name.contains("max") || f.name.contains("len") {
+                EvalValue::Uint(8)
+            } else {
+                EvalValue::Uint((seed + i as u64) % 8)
+            };
+            fields.push((f.name.clone(), val));
+        }
+        out.push(EvalValue::Struct(s.name.clone(), fields));
+    }
+    out
 }
 
 fn default_vectors(arity: usize) -> Vec<Vec<EvalValue>> {
@@ -534,17 +769,100 @@ fn default_vectors(arity: usize) -> Vec<Vec<EvalValue>> {
     }
 }
 
-/// Translates `rust_src` to Rattle `.rt`, re-parses the generated Rattle `.rt`,
-/// and runs differential execution across every pure scalar function!
+fn run_differential_comparison(
+    module_name: &str,
+    rust_mod: &Module,
+    rattle_mod: &Module,
+    source_mod: &Module,
+) -> DifferentialReport {
+    let mut cases = Vec::new();
+    let mut functions_verified = 0usize;
+    let mut mismatches = 0usize;
+
+    // 1. Verify top-level pure scalar functions
+    for f in &source_mod.functions {
+        if !is_scalar_u64_fn(f) {
+            continue;
+        }
+        functions_verified += 1;
+        for vec_in in default_vectors(f.parameters.len()) {
+            let rust_out = eval_function(rust_mod, &f.name, &vec_in);
+            let rattle_out = eval_function(rattle_mod, &f.name, &vec_in);
+            let matched = rust_out == rattle_out;
+            if !matched {
+                mismatches += 1;
+            }
+            cases.push(DiffCaseResult {
+                function: f.name.clone(),
+                inputs: vec_in,
+                rust_output: rust_out,
+                rattle_output: rattle_out,
+                matched,
+            });
+        }
+    }
+
+    // 2. Verify `impl` methods on scalar-field structs
+    for imp in &source_mod.impls {
+        if imp.trait_name.as_deref() == Some("Model") {
+            continue;
+        }
+        let Some(sdef) = source_mod.structs.iter().find(|s| s.name == imp.target_type) else {
+            continue;
+        };
+        let self_vecs = default_struct_vectors(sdef);
+        if self_vecs.is_empty() {
+            continue;
+        }
+        for m in &imp.methods {
+            if !is_verifiable_impl_method(m) {
+                continue;
+            }
+            functions_verified += 1;
+            let param_vecs = default_vectors(m.parameters.len());
+            for sv in &self_vecs {
+                for pv in &param_vecs {
+                    let rust_out = eval_method(rust_mod, &sdef.name, &m.name, sv, pv);
+                    let rattle_out = eval_method(rattle_mod, &sdef.name, &m.name, sv, pv);
+                    let matched = rust_out == rattle_out;
+                    if !matched {
+                        mismatches += 1;
+                    }
+                    let mut all_inputs = vec![sv.clone()];
+                    all_inputs.extend(pv.iter().cloned());
+                    cases.push(DiffCaseResult {
+                        function: format!("{}::{}", sdef.name, m.name),
+                        inputs: all_inputs,
+                        rust_output: rust_out,
+                        rattle_output: rattle_out,
+                        matched,
+                    });
+                }
+            }
+        }
+    }
+
+    DifferentialReport {
+        module_name: module_name.to_string(),
+        functions_verified,
+        total_vectors: cases.len(),
+        mismatches,
+        cases,
+    }
+}
+
+/// Direction A: Translates `rust_src` to Rattle `.rt`, re-parses the generated Rattle `.rt`,
+/// and runs differential execution across every pure scalar function & verifiable `impl` method!
 pub fn differential_verify_rust_to_rattle(
     module_name: &str,
     rust_src: &str,
 ) -> BridgeResult<DifferentialReport> {
-    let orig_mod = RustFrontend::new().analyze_source(module_name, rust_src)?;
+    let mut orig_mod = RustFrontend::new().analyze_source(module_name, rust_src)?;
+    TypeResolutionPass.run(&mut orig_mod)?;
 
-    // Full lowering + codegen pipeline -> Rattle `.rt`
     let mut lowered_mod = orig_mod.clone();
     let passes: Vec<Box<dyn CompilerPass>> = vec![
+        Box::new(TypeResolutionPass),
         Box::new(PackedStructLoweringPass),
         Box::new(UnionLoweringPass),
         Box::new(StaticMutLoweringPass),
@@ -568,44 +886,58 @@ pub fn differential_verify_rust_to_rattle(
         .find(|f| f.path.ends_with(".rt"))
         .ok_or_else(|| BridgeError::new("no .rt file emitted by RattleBackend"))?;
 
-    // Re-parse the emitted Rattle `.rt` file through RattleFrontend!
     let mut reparsed_rattle_mod = RattleFrontend::new().analyze_source(module_name, &rt_file.content)?;
-    // Match overflow behavior for fair differential comparison
+    TypeResolutionPass.run(&mut reparsed_rattle_mod)?;
     OverflowPolicyPass::new(OverflowBehavior::Panic).run(&mut reparsed_rattle_mod)?;
 
-    let mut cases = Vec::new();
-    let mut functions_verified = 0usize;
-    let mut mismatches = 0usize;
+    Ok(run_differential_comparison(
+        module_name,
+        &orig_mod,
+        &reparsed_rattle_mod,
+        &orig_mod,
+    ))
+}
 
-    for f in &orig_mod.functions {
-        if !is_scalar_u64_fn(f) {
-            continue;
-        }
-        functions_verified += 1;
-        for vec_in in default_vectors(f.parameters.len()) {
-            let rust_out = eval_function(&orig_mod, &f.name, &vec_in);
-            let rattle_out = eval_function(&reparsed_rattle_mod, &f.name, &vec_in);
-            let matched = rust_out == rattle_out;
-            if !matched {
-                mismatches += 1;
-            }
-            cases.push(DiffCaseResult {
-                function: f.name.clone(),
-                inputs: vec_in,
-                rust_output: rust_out,
-                rattle_output: rattle_out,
-                matched,
-            });
-        }
+/// Direction B (v0.5.0): Translates verified Rattle `.rt` to pure `#![no_std]` Rust,
+/// re-parses the emitted Rust `.rs`, and runs differential execution across top-level
+/// functions and struct `impl` methods!
+pub fn differential_verify_rattle_to_rust(
+    module_name: &str,
+    rattle_src: &str,
+) -> BridgeResult<DifferentialReport> {
+    let mut orig_rattle_mod = RattleFrontend::new().analyze_source(module_name, rattle_src)?;
+    TypeResolutionPass.run(&mut orig_rattle_mod)?;
+    OverflowPolicyPass::new(OverflowBehavior::Panic).run(&mut orig_rattle_mod)?;
+
+    let mut lowered_mod = orig_rattle_mod.clone();
+    let passes: Vec<Box<dyn CompilerPass>> = vec![
+        Box::new(TypeResolutionPass),
+        Box::new(TypeNormalizationPass::new(TargetKind::PureRustNoStd)),
+        Box::new(OverflowPolicyPass::new(OverflowBehavior::Panic)),
+        Box::new(OwnershipLoweringPass),
+    ];
+    for p in &passes {
+        let _ = p.run(&mut lowered_mod)?;
     }
 
-    Ok(DifferentialReport {
-        module_name: module_name.to_string(),
-        functions_verified,
-        total_vectors: cases.len(),
-        mismatches,
-        cases,
-    })
+    let backend = RustBackend::new(true);
+    backend.validate(&lowered_mod)?;
+    let files = backend.generate(&lowered_mod)?;
+    let rs_file = files
+        .iter()
+        .find(|f| f.path.ends_with(".rs"))
+        .ok_or_else(|| BridgeError::new("no .rs file emitted by RustBackend"))?;
+
+    let mut reparsed_rust_mod = RustFrontend::new().analyze_source(module_name, &rs_file.content)?;
+    TypeResolutionPass.run(&mut reparsed_rust_mod)?;
+    OverflowPolicyPass::new(OverflowBehavior::Panic).run(&mut reparsed_rust_mod)?;
+
+    Ok(run_differential_comparison(
+        module_name,
+        &reparsed_rust_mod,
+        &orig_rattle_mod,
+        &orig_rattle_mod,
+    ))
 }
 
 #[cfg(test)]
@@ -616,9 +948,10 @@ mod tests {
     fn verifies_kernel_allocator_equivalence_with_zero_mismatches() {
         let src = r#"
 #![no_std]
+pub type PhysAddr = u64;
 pub const PAGE_SIZE: u64 = 1 << 12;
 
-pub fn align_up(addr: u64, align: u64) -> u64 {
+pub fn align_up(addr: PhysAddr, align: u64) -> PhysAddr {
     let mask = align - 1;
     (addr + mask) & (!mask)
 }
@@ -636,5 +969,81 @@ pub fn count_set_bits(mut word: u64) -> u64 {
         assert_eq!(report.functions_verified, 2);
         assert!(report.total_vectors >= 13);
         assert_eq!(report.mismatches, 0);
+    }
+
+    #[test]
+    fn evaluates_structs_arrays_and_impl_methods_in_direction_b() {
+        let rt_src = r#"
+#[derive(Drop)]
+pub struct BoundedRing {
+    pub head: usize,
+    pub tail: usize,
+    pub capacity: usize,
+    ghost valid_indices: { (head < capacity) × (tail < capacity) },
+}
+
+impl Model for BoundedRing {
+    ghost Value = { ℕ };
+    ghost BoundedRing = { λ h t c. h };
+}
+
+impl BoundedRing {
+    #[total]
+    pub fn is_empty(&self) -> bool {
+        self.head == self.tail
+    }
+
+    #[total]
+    pub fn next_head(&self) -> usize
+        requires { self.now.head < self.now.capacity }
+        ensures { result < self.now.capacity }
+    {
+        prove! { self.capacity > 0 };
+        let candidate = self.head + 1;
+        if candidate == self.capacity {
+            0
+        } else {
+            candidate
+        }
+    }
+}
+
+#[total]
+pub fn saturating_sub_u64(a: u64, b: u64) -> u64
+    ensures { result <= a }
+{
+    if a < b { 0 } else { a - b }
+}
+"#;
+        let report = differential_verify_rattle_to_rust("verified_math", rt_src).unwrap();
+        // saturating_sub_u64 + BoundedRing::is_empty + BoundedRing::next_head
+        assert_eq!(report.functions_verified, 3);
+        assert!(report.total_vectors >= 12);
+        assert_eq!(report.mismatches, 0);
+    }
+
+    #[test]
+    fn evaluates_array_indexing_and_struct_field_mutation() {
+        let src = r#"
+pub struct Counter {
+    pub val: u64,
+}
+
+pub fn sum_first_three(a: u64, b: u64) -> u64 {
+    let mut arr = [a, b, 10];
+    arr[2] = arr[0] + arr[1];
+    let mut c = Counter { val: 0 };
+    c.val = arr[0] + arr[1] + arr[2];
+    c.val
+}
+"#;
+        let report = differential_verify_rust_to_rattle("arr_struct", src).unwrap();
+        assert_eq!(report.functions_verified, 1);
+        assert_eq!(report.mismatches, 0);
+        let module = RustFrontend::new().analyze_source("arr_struct", src).unwrap();
+        assert_eq!(
+            eval_function(&module, "sum_first_three", &[EvalValue::Uint(3), EvalValue::Uint(5)]),
+            EvalValue::Uint(16)
+        );
     }
 }
