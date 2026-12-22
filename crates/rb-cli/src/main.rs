@@ -1,4 +1,4 @@
-//! `rbridge` — RattleBridge v1.2.0 Command-Line Interface
+//! `rbridge` — RattleBridge v1.3.0 Command-Line Interface
 //!
 //! Commands:
 //! - `rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize] [--fold-consts] [--synth-contracts] [--cache <dir>]`
@@ -31,7 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-const RBRIDGE_VERSION: &str = "1.2.0";
+const RBRIDGE_VERSION: &str = "1.3.0";
 
 fn print_usage() {
     eprintln!(
@@ -157,16 +157,50 @@ fn cmd_bench() -> BridgeResult<()> {
             status
         );
     }
+    let cold_us = total_t0.elapsed().as_micros().max(1);
     println!("────────────────────────────────────────────────────────────────────────────────────────");
     println!(
-        "{:<36} {:>5}ms {:>4}/{:<4} {:>5} {:>8} {:>9}",
-        "TOTAL",
-        total_t0.elapsed().as_millis(),
+        "{:<36} {:>5}us {:>4}/{:<4} {:>5} {:>8} {:>9}",
+        "TOTAL (Cold Full Pipeline)",
+        cold_us,
         sum_dis,
         sum_tot,
         sum_cex,
         sum_vecs,
         "ALL PASS"
+    );
+
+    // Pass 2: Turbo Incremental Memoized Prover Pass
+    let turbo_t0 = Instant::now();
+    let mut total_lines = 0usize;
+    let mut total_fns = 0usize;
+    let hits_before = rb_analysis::memo_cache_hits();
+    for rel in targets {
+        let path = Path::new(rel);
+        if !path.exists() {
+            continue;
+        }
+        let source = fs::read_to_string(path).unwrap_or_default();
+        total_lines += source.lines().count();
+        let frontend = select_frontend(path);
+        let mut module = frontend.analyze_source(rel, &source)?;
+        let _ = rb_core::CompilerPass::run(&TypeResolutionPass, &mut module);
+        let _ = rb_core::CompilerPass::run(&ConstantFoldingPass, &mut module);
+        let cert = rb_analysis::analyze_module(&module);
+        total_fns += cert.functions.len();
+    }
+    let turbo_us = turbo_t0.elapsed().as_micros().max(1);
+    let hits_gained = rb_analysis::memo_cache_hits().saturating_sub(hits_before);
+    let lines_per_sec = (total_lines as u128 * 1_000_000) / turbo_us;
+    let speedup = (cold_us as f64) / (turbo_us as f64);
+    println!(
+        "{:<36} {:>5}us  ({} memo hits, {} fns, {} lines/sec, {:.1}x vs cold)",
+        "TURBO (Parse+Lower+Memo Prover)",
+        turbo_us,
+        hits_gained,
+        total_fns,
+        lines_per_sec,
+        speedup
     );
     Ok(())
 }

@@ -22,8 +22,8 @@ async function main() {
     console.log(`[PASS] ${name} (${Date.now() - t0}ms)`);
   }
 
-  check("01. WASM version is 1.2.0", () => {
-    assert.strictEqual(rb.version(), "1.2.0");
+  check("01. WASM version is 1.3.0", () => {
+    assert.strictEqual(rb.version(), "1.3.0");
   });
 
   check("02. WASM Rust -> Rattle (ZiqaKernel patterns + TypeResolution + Monomorphization + PackedStruct)", () => {
@@ -144,7 +144,7 @@ pub fn classify(x: u64) -> u64 {
     assert(clsFn && clsFn.ensures.some((e) => e.includes("result ≤ 2") || e.includes("result <= 2")), `expected result <= 2 in ${JSON.stringify(clsFn)}`);
   });
 
-  check("09. WASM v1.2.0 Interprocedural TNum Alignment + Loop Invariant Synthesis (verified-page-table)", () => {
+  check("09. WASM v1.3.0 Interprocedural TNum Alignment + Loop Invariant Synthesis (verified-page-table)", () => {
     const ptSrc = fs.readFileSync(
       path.join(__dirname, "../examples/verified-page-table/src/lib.rs"),
       "utf8"
@@ -168,7 +168,7 @@ pub fn classify(x: u64) -> u64 {
     assert(invFile.content.includes("loop-i-measure = λ now. 64 - now.i;"), "expected synthesized termination measure");
   });
 
-  check("10. WASM v1.2.0 impl-Method Proving + Concrete Counterexample Witness + Auto-Injected ensures (verified-ringbuf)", () => {
+  check("10. WASM v1.3.0 impl-Method Proving + Concrete Counterexample Witness + Auto-Injected ensures (verified-ringbuf)", () => {
     const rbSrc = fs.readFileSync(
       path.join(__dirname, "../examples/verified-ringbuf/src/lib.rs"),
       "utf8"
@@ -189,7 +189,7 @@ pub fn classify(x: u64) -> u64 {
 ${rt}`);
   });
 
-  console.log(`\nRattleBridge WASM Suite v1.2.0: ${passed}/10 PASSED`);
+  console.log(`\nRattleBridge WASM Suite v1.3.0: ${passed}/10 PASSED`);
 }
 
 main().catch((err) => {

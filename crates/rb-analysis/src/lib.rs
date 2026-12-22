@@ -2058,19 +2058,121 @@ pub struct VerificationCertificate {
     pub certificate_sha256: String,
 }
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{OnceLock, RwLock};
+
+static MEMO_CACHE: OnceLock<RwLock<HashMap<u64, FunctionAnalysis>>> = OnceLock::new();
+static MEMO_HITS: AtomicUsize = AtomicUsize::new(0);
+
+fn memo_cache() -> &'static RwLock<HashMap<u64, FunctionAnalysis>> {
+    MEMO_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn clear_memo_cache() {
+    if let Ok(mut guard) = memo_cache().write() {
+        guard.clear();
+    }
+    MEMO_HITS.store(0, Ordering::Relaxed);
+}
+
+pub fn memo_cache_hits() -> usize {
+    MEMO_HITS.load(Ordering::Relaxed)
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn function_memo_key(module: &Module, func: &Function, struct_target: Option<&str>) -> u64 {
+    let sig = format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}",
+        struct_target,
+        module.consts.len(),
+        func.name,
+        func.contracts.requires.len(),
+        func.body
+    );
+    fnv1a_64(sig.as_bytes())
+}
+
+fn analyze_function_cached(module: &Module, func: &Function, struct_target: Option<&str>) -> FunctionAnalysis {
+    let key = function_memo_key(module, func, struct_target);
+    if let Ok(guard) = memo_cache().read() {
+        if let Some(hit) = guard.get(&key) {
+            MEMO_HITS.fetch_add(1, Ordering::Relaxed);
+            return hit.clone();
+        }
+    }
+    let result = analyze_function_scoped(module, func, struct_target);
+    if let Ok(mut guard) = memo_cache().write() {
+        if guard.len() < 4096 {
+            guard.insert(key, result.clone());
+        }
+    }
+    result
+}
+
 pub fn analyze_module(module: &Module) -> VerificationCertificate {
-    let mut functions = Vec::new();
+    let mut work: Vec<(&Function, Option<&str>)> = Vec::with_capacity(module.functions.len() + 8);
     for f in &module.functions {
-        functions.push(analyze_function(module, f));
+        work.push((f, None));
     }
     for imp in &module.impls {
         if imp.trait_name.as_deref() == Some("Model") {
             continue;
         }
         for m in &imp.methods {
-            functions.push(analyze_function_scoped(module, m, Some(&imp.target_type)));
+            work.push((m, Some(imp.target_type.as_str())));
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let functions: Vec<FunctionAnalysis> = if work.len() >= 4 {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(work.len());
+        if cores > 1 {
+            let chunk_size = (work.len() + cores - 1) / cores;
+            let mut results: Vec<Vec<FunctionAnalysis>> = Vec::with_capacity(cores);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(cores);
+                for chunk in work.chunks(chunk_size) {
+                    handles.push(s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(f, target)| analyze_function_cached(module, f, *target))
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        results.push(part);
+                    }
+                }
+            });
+            results.into_iter().flatten().collect()
+        } else {
+            work.iter()
+                .map(|(f, target)| analyze_function_cached(module, f, *target))
+                .collect()
+        }
+    } else {
+        work.iter()
+            .map(|(f, target)| analyze_function_cached(module, f, *target))
+            .collect()
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let functions: Vec<FunctionAnalysis> = work
+        .iter()
+        .map(|(f, target)| analyze_function_cached(module, f, *target))
+        .collect();
     let total_obligations: usize = functions.iter().map(|f| f.obligations.len()).sum();
     let discharged_obligations: usize = functions.iter().map(|f| f.discharged_count()).sum();
     let unproven_obligations = total_obligations - discharged_obligations;
@@ -2107,7 +2209,7 @@ impl VerificationCertificate {
     pub fn format_summary(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
-            "RattleBridge Formal Analysis Certificate (v1.2.0) — `{}`\n",
+            "RattleBridge Formal Analysis Certificate (v1.3.0 Turbo) — `{}`\n",
             self.module_name
         ));
         out.push_str("════════════════════════════════════════════════════════\n");
@@ -2592,5 +2694,36 @@ mod tests {
         let m = cert.functions.iter().find(|f| f.name == "RingBuf::available").unwrap();
         assert_eq!(m.discharged_count(), 1);
         assert_eq!(m.unproven_count(), 0);
+    }
+
+    #[test]
+    fn turbo_memo_cache_accelerates_repeat_proving() {
+        clear_memo_cache();
+        let mut module = Module { name: "memo_test".to_string(), ..Default::default() };
+        module.functions.push(Function {
+            id: FunctionId(0),
+            visibility: Visibility::Public,
+            name: "mask_u8".to_string(),
+            generics: vec![],
+            receiver: ReceiverKind::None,
+            is_unsafe: false,
+            is_const: false,
+            is_extern_c: false,
+            parameters: vec![Parameter { id: ValueId(0), name: "x".to_string(), mutable: false, ty: Type::u64() }],
+            return_type: Type::u64(),
+            contracts: FunctionContracts::default(),
+            body: vec![Stmt::TailExpr(Expr::Binary {
+                op: BinaryOperator::BitAnd,
+                left: Box::new(Expr::Var("x".to_string())),
+                right: Box::new(Expr::Literal(Literal::Unsigned(255))),
+                overflow: OverflowBehavior::Wrapping,
+            })],
+            low_ir: None,
+        });
+        let c1 = analyze_module(&module);
+        let before = memo_cache_hits();
+        let c2 = analyze_module(&module);
+        assert_eq!(c1.certificate_sha256, c2.certificate_sha256);
+        assert!(memo_cache_hits() > before, "expected TurboMemoCache hit on second analyze_module");
     }
 }
