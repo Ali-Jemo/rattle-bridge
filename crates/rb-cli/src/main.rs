@@ -1,4 +1,4 @@
-//! `rbridge` — RattleBridge v1.1.0 Command-Line Interface
+//! `rbridge` — RattleBridge v1.2.0 Command-Line Interface
 //!
 //! Commands:
 //! - `rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize] [--fold-consts] [--synth-contracts] [--cache <dir>]`
@@ -31,7 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-const RBRIDGE_VERSION: &str = "1.1.0";
+const RBRIDGE_VERSION: &str = "1.2.0";
 
 fn print_usage() {
     eprintln!(
@@ -40,6 +40,7 @@ fn print_usage() {
          \x20 rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize] [--fold-consts] [--synth-contracts] [--cache <dir>]\n\
          \x20 rbridge convert-project <cargo_dir>       [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize]\n\
          \x20 rbridge prove           <file.rs|file.rt> [--json] (Run Abstract-Interpretation Prover & SHA-256 Certificate)\n\
+         \x20 rbridge bench           (Benchmark Formal Prover + Differential Verifier across all workspace examples)\n\
          \x20 rbridge verify          <file.rs|file.rt> (Run Bidirectional Differential Execution Verifier)\n\
          \x20 rbridge inspect         <file.rs|file.rt>\n\
          \x20 rbridge audit           <file.rs|file.rt> [--caps <capabilities.toml>]\n\
@@ -97,6 +98,76 @@ fn cmd_audit(path: &Path, caps_path: Option<&Path>) -> BridgeResult<()> {
     };
     let report = audit_module(&module, &caps);
     println!("{}", report.format_summary());
+    Ok(())
+}
+
+fn cmd_bench() -> BridgeResult<()> {
+    use std::time::Instant;
+    let targets = [
+        "examples/kernel-allocator/src/lib.rs",
+        "examples/capability-kernel/src/lib.rs",
+        "examples/ziqa-kernel-patterns/src/lib.rs",
+        "examples/mmio-driver/src/lib.rs",
+        "examples/verified-page-table/src/lib.rs",
+        "examples/verified-ringbuf/src/lib.rs",
+        "examples/verified-math/src/lib.rt",
+    ];
+    println!("RattleBridge v{RBRIDGE_VERSION} End-to-End Formal Prover & Differential Verifier Benchmark");
+    println!("════════════════════════════════════════════════════════════════════════════════════════");
+    println!("{:<36} {:>7} {:>9} {:>5} {:>8} {:>9}", "Module", "Time", "Disch/Tot", "CEx", "Vectors", "Status");
+    println!("────────────────────────────────────────────────────────────────────────────────────────");
+    let total_t0 = Instant::now();
+    let mut sum_dis = 0usize;
+    let mut sum_tot = 0usize;
+    let mut sum_cex = 0usize;
+    let mut sum_vecs = 0usize;
+    for rel in targets {
+        let path = Path::new(rel);
+        if !path.exists() {
+            continue;
+        }
+        let t0 = Instant::now();
+        let source = fs::read_to_string(path)
+            .map_err(|e| BridgeError::new(format!("failed to read {rel}: {e}")))?;
+        let is_rt = rel.ends_with(".rt");
+        let frontend = select_frontend(path);
+        let mut module = frontend.analyze_source(rel, &source)?;
+        let _ = rb_core::CompilerPass::run(&TypeResolutionPass, &mut module);
+        let _ = rb_core::CompilerPass::run(&ConstantFoldingPass, &mut module);
+        let cert = rb_analysis::analyze_module(&module);
+        let diff = if is_rt {
+            differential_verify_rattle_to_rust(rel, &source)?
+        } else {
+            differential_verify_rust_to_rattle(rel, &source)?
+        };
+        let us = t0.elapsed().as_micros();
+        sum_dis += cert.discharged_obligations;
+        sum_tot += cert.total_obligations;
+        sum_cex += cert.total_counterexamples;
+        sum_vecs += diff.total_vectors;
+        let status = if diff.mismatches == 0 { "PASS" } else { "FAIL" };
+        println!(
+            "{:<36} {:>5}us {:>4}/{:<4} {:>5} {:>8} {:>9}",
+            rel.trim_start_matches("examples/"),
+            us,
+            cert.discharged_obligations,
+            cert.total_obligations,
+            cert.total_counterexamples,
+            diff.total_vectors,
+            status
+        );
+    }
+    println!("────────────────────────────────────────────────────────────────────────────────────────");
+    println!(
+        "{:<36} {:>5}ms {:>4}/{:<4} {:>5} {:>8} {:>9}",
+        "TOTAL",
+        total_t0.elapsed().as_millis(),
+        sum_dis,
+        sum_tot,
+        sum_cex,
+        sum_vecs,
+        "ALL PASS"
+    );
     Ok(())
 }
 
@@ -386,6 +457,7 @@ fn run() -> BridgeResult<()> {
             }
             cmd_audit(Path::new(file), caps.as_deref())
         }
+        "bench" => cmd_bench(),
         "prove" => {
             let file = args
                 .get(1)

@@ -22,8 +22,8 @@ async function main() {
     console.log(`[PASS] ${name} (${Date.now() - t0}ms)`);
   }
 
-  check("01. WASM version is 1.1.0", () => {
-    assert.strictEqual(rb.version(), "1.1.0");
+  check("01. WASM version is 1.2.0", () => {
+    assert.strictEqual(rb.version(), "1.2.0");
   });
 
   check("02. WASM Rust -> Rattle (ZiqaKernel patterns + TypeResolution + Monomorphization + PackedStruct)", () => {
@@ -144,7 +144,7 @@ pub fn classify(x: u64) -> u64 {
     assert(clsFn && clsFn.ensures.some((e) => e.includes("result ≤ 2") || e.includes("result <= 2")), `expected result <= 2 in ${JSON.stringify(clsFn)}`);
   });
 
-  check("09. WASM v1.1.0 Interprocedural TNum Alignment + Loop Invariant Synthesis (verified-page-table)", () => {
+  check("09. WASM v1.2.0 Interprocedural TNum Alignment + Loop Invariant Synthesis (verified-page-table)", () => {
     const ptSrc = fs.readFileSync(
       path.join(__dirname, "../examples/verified-page-table/src/lib.rs"),
       "utf8"
@@ -168,7 +168,28 @@ pub fn classify(x: u64) -> u64 {
     assert(invFile.content.includes("loop-i-measure = λ now. 64 - now.i;"), "expected synthesized termination measure");
   });
 
-  console.log(`\nRattleBridge WASM Suite v1.1.0: ${passed}/9 PASSED`);
+  check("10. WASM v1.2.0 impl-Method Proving + Concrete Counterexample Witness + Auto-Injected ensures (verified-ringbuf)", () => {
+    const rbSrc = fs.readFileSync(
+      path.join(__dirname, "../examples/verified-ringbuf/src/lib.rs"),
+      "utf8"
+    );
+    const proof = rb.prove(rbSrc, false);
+    assert.strictEqual(proof.ok, true, proof.error);
+    const avail = proof.certificate.functions.find((f) => f.name === "RingBuf::available");
+    assert(avail && avail.discharged === 1 && avail.unproven === 0, `expected RingBuf::available discharged, got ${JSON.stringify(avail)}`);
+    const maskFn = proof.certificate.functions.find((f) => f.name === "RingBuf::mask_index");
+    assert(maskFn && maskFn.ensures.some((e) => e.includes("result <= 63")), `expected result <= 63 in ${JSON.stringify(maskFn)}`);
+    const ratioFn = proof.certificate.functions.find((f) => f.name === "fill_ratio_percent");
+    assert(ratioFn && ratioFn.counterexamples.some((c) => c.obligation === "div_by_zero" && c.assignments.includes("cap=0")), `expected cap=0 counterexample in ${JSON.stringify(ratioFn)}`);
+
+    const conv = rb.convertRustToRattle(rbSrc);
+    assert.strictEqual(conv.ok, true, conv.error);
+    const rt = conv.files.find((f) => f.path.endsWith(".rt")).content;
+    assert(rt.includes("ensures rb_proved_0 { result <= 63 }"), `expected auto-injected ensures in:
+${rt}`);
+  });
+
+  console.log(`\nRattleBridge WASM Suite v1.2.0: ${passed}/10 PASSED`);
 }
 
 main().catch((err) => {

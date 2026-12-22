@@ -804,11 +804,19 @@ pub struct LoopInvariantSynthesis {
     pub measure_expr: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CounterexampleWitness {
+    pub obligation: String,
+    pub trigger: String,
+    pub assignments: Vec<(String, u64)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FunctionAnalysis {
     pub name: String,
     pub return_val: AbsVal,
     pub obligations: Vec<ProofObligation>,
+    pub counterexamples: Vec<CounterexampleWitness>,
     pub synthesized_ensures: Vec<String>,
     pub loop_invariants: Vec<LoopInvariantSynthesis>,
     pub recommended_tactic: String,
@@ -948,6 +956,7 @@ struct Analyzer<'a> {
     harvested_envs: Vec<AbsEnv>,
     rel_ge: Vec<(String, String)>,
     loop_invariants: Vec<LoopInvariantSynthesis>,
+    counterexamples: Vec<CounterexampleWitness>,
     has_bitops: bool,
 }
 
@@ -998,6 +1007,7 @@ impl<'a> Analyzer<'a> {
             harvested_envs: Vec::new(),
             rel_ge: Vec::new(),
             loop_invariants: Vec::new(),
+            counterexamples: Vec::new(),
             has_bitops: false,
         }
     }
@@ -1165,9 +1175,37 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn expr_place_key(expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Var(n) => Some(n.clone()),
+            Expr::Field { base, field } => {
+                if let Expr::Var(b) = base.as_ref() {
+                    Some(format!("{b}.{field}"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn record_counterexample(&mut self, obligation: &str, trigger: String, assignments: Vec<(String, u64)>) {
+        if assignments.is_empty() {
+            return;
+        }
+        let witness = CounterexampleWitness {
+            obligation: obligation.to_string(),
+            trigger,
+            assignments,
+        };
+        if !self.counterexamples.contains(&witness) {
+            self.counterexamples.push(witness);
+        }
+    }
+
     fn push_rel_guard(&mut self, cond: &Expr, take_true: bool) {
         if let Expr::Binary { op, left, right, .. } = cond {
-            if let (Expr::Var(ln), Expr::Var(rn)) = (left.as_ref(), right.as_ref()) {
+            if let (Some(ln), Some(rn)) = (Self::expr_place_key(left), Self::expr_place_key(right)) {
                 let eff = if take_true {
                     *op
                 } else {
@@ -1212,6 +1250,14 @@ impl<'a> Analyzer<'a> {
                 .or_else(|| self.consts.get(name))
                 .copied()
                 .unwrap_or(AbsVal::top(BitWidth::W64)),
+            Expr::Field { base, field } => {
+                if let Expr::Var(b) = base.as_ref() {
+                    let key = format!("{b}.{field}");
+                    env.get(&key).copied().unwrap_or(AbsVal::top(BitWidth::W64))
+                } else {
+                    AbsVal::top(BitWidth::W64)
+                }
+            }
             Expr::Binary { op, left, right, .. } => {
                 let l = self.eval_expr_pure(left, env);
                 let r = self.eval_expr_pure(right, env);
@@ -1251,6 +1297,16 @@ impl<'a> Analyzer<'a> {
                     match op {
                         BinaryOperator::Add if check_ov => {
                             let ok = lu.hi.checked_add(ru.hi).is_some_and(|s| s <= w.mask());
+                            if !ok {
+                                let mut assigns = Vec::new();
+                                if let Some(ln) = Self::expr_place_key(left) {
+                                    assigns.push((ln, lu.hi.min(u64::MAX as u128) as u64));
+                                }
+                                if let Some(rn) = Self::expr_place_key(right) {
+                                    assigns.push((rn, ru.hi.min(u64::MAX as u128).max(1) as u64));
+                                }
+                                self.record_counterexample("no_add_overflow", "unsigned addition wraps/panics".to_string(), assigns);
+                            }
                             self.record_obligation(
                                 ObligationKind::NoAddOverflow,
                                 format!("add([{},{}], [{},{}])", lu.lo, lu.hi, ru.lo, ru.hi),
@@ -1264,13 +1320,25 @@ impl<'a> Analyzer<'a> {
                             );
                         }
                         BinaryOperator::Subtract if check_ov => {
-                            let rel_ok = match (left.as_ref(), right.as_ref()) {
-                                (Expr::Var(ln), Expr::Var(rn)) => {
-                                    ln == rn || self.rel_ge.iter().any(|(a, b)| a == ln && b == rn)
+                            let rel_ok = match (Self::expr_place_key(left), Self::expr_place_key(right)) {
+                                (Some(ln), Some(rn)) => {
+                                    ln == rn || self.rel_ge.iter().any(|(a, b)| a == &ln && b == &rn)
                                 }
                                 _ => false,
                             };
                             let ok = lu.lo >= ru.hi || rel_ok;
+                            if !ok {
+                                let mut assigns = Vec::new();
+                                let lv = lu.lo.min(u64::MAX as u128) as u64;
+                                let rv = ru.hi.min(u64::MAX as u128).max(lv.saturating_add(1) as u128) as u64;
+                                if let Some(ln) = Self::expr_place_key(left) {
+                                    assigns.push((ln, lv));
+                                }
+                                if let Some(rn) = Self::expr_place_key(right) {
+                                    assigns.push((rn, rv));
+                                }
+                                self.record_counterexample("no_sub_underflow", "unsigned subtraction underflows".to_string(), assigns);
+                            }
                             self.record_obligation(
                                 ObligationKind::NoSubUnderflow,
                                 format!("sub([{},{}], [{},{}])", lu.lo, lu.hi, ru.lo, ru.hi),
@@ -1285,6 +1353,16 @@ impl<'a> Analyzer<'a> {
                         }
                         BinaryOperator::Multiply if check_ov => {
                             let ok = lu.hi.checked_mul(ru.hi).is_some_and(|p| p <= w.mask());
+                            if !ok {
+                                let mut assigns = Vec::new();
+                                if let Some(ln) = Self::expr_place_key(left) {
+                                    assigns.push((ln, lu.hi.min(u64::MAX as u128) as u64));
+                                }
+                                if let Some(rn) = Self::expr_place_key(right) {
+                                    assigns.push((rn, ru.hi.min(u64::MAX as u128).max(2) as u64));
+                                }
+                                self.record_counterexample("no_mul_overflow", "unsigned multiplication overflows".to_string(), assigns);
+                            }
                             self.record_obligation(
                                 ObligationKind::NoMulOverflow,
                                 format!("mul([{},{}], [{},{}])", lu.lo, lu.hi, ru.lo, ru.hi),
@@ -1299,6 +1377,13 @@ impl<'a> Analyzer<'a> {
                         }
                         BinaryOperator::Divide | BinaryOperator::Remainder => {
                             let ok = ru.lo >= 1;
+                            if !ok {
+                                let mut assigns = Vec::new();
+                                if let Some(rn) = Self::expr_place_key(right) {
+                                    assigns.push((rn, 0));
+                                }
+                                self.record_counterexample("div_by_zero", "division/remainder by zero".to_string(), assigns);
+                            }
                             self.record_obligation(
                                 ObligationKind::DivByZero,
                                 format!("divisor([{},{}])", ru.lo, ru.hi),
@@ -1313,6 +1398,13 @@ impl<'a> Analyzer<'a> {
                         }
                         BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
                             let ok = ru.hi < w.bits() as u128;
+                            if !ok {
+                                let mut assigns = Vec::new();
+                                if let Some(rn) = Self::expr_place_key(right) {
+                                    assigns.push((rn, w.bits() as u64));
+                                }
+                                self.record_counterexample("shift_in_bounds", format!("shift amount >= {}", w.bits()), assigns);
+                            }
                             self.record_obligation(
                                 ObligationKind::ShiftInBounds { bit_width: w.bits() },
                                 format!("shift([{},{}])", ru.lo, ru.hi),
@@ -1702,6 +1794,20 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
+        // Inject concrete counterexample witnesses directly into adversarial vectors!
+        for cw in &self.counterexamples {
+            let mut vec_row = vec![1u64; self.param_names.len()];
+            let mut matched_any = false;
+            for (k, val) in &cw.assignments {
+                if let Some(pos) = self.param_names.iter().position(|p| p == k) {
+                    vec_row[pos] = *val;
+                    matched_any = true;
+                }
+            }
+            if matched_any && !out.contains(&vec_row) {
+                out.push(vec_row);
+            }
+        }
         out
     }
 }
@@ -1784,8 +1890,25 @@ fn seed_requires_into_env(func: &Function, env: &mut AbsEnv, rel_ge: &mut Vec<(S
 }
 
 pub fn analyze_function(module: &Module, func: &Function) -> FunctionAnalysis {
+    analyze_function_scoped(module, func, None)
+}
+
+pub fn analyze_function_scoped(module: &Module, func: &Function, struct_target: Option<&str>) -> FunctionAnalysis {
     let mut analyzer = Analyzer::new(module, func, 0);
     let mut entry: AbsEnv = HashMap::new();
+    if let Some(sname) = struct_target {
+        if let Some(sdef) = module.structs.iter().find(|s| s.name == sname) {
+            for field in &sdef.fields {
+                let w = BitWidth::from_type(&field.ty).unwrap_or(BitWidth::W64);
+                let init = if matches!(field.ty, Type::Bool) {
+                    AbsVal::range_u(BitWidth::W8, 0, 1)
+                } else {
+                    AbsVal::top(w)
+                };
+                entry.insert(format!("self.{}", field.name), init);
+            }
+        }
+    }
     for p in &func.parameters {
         let w = BitWidth::from_type(&p.ty).unwrap_or(BitWidth::W64);
         let init = if matches!(p.ty, Type::Bool) {
@@ -1832,10 +1955,15 @@ pub fn analyze_function(module: &Module, func: &Function) -> FunctionAnalysis {
         "omega".to_string()
     };
 
+    let display_name = match struct_target {
+        Some(s) => format!("{s}::{}", func.name),
+        None => func.name.clone(),
+    };
     FunctionAnalysis {
-        name: func.name.clone(),
+        name: display_name,
         return_val: ret_val,
         obligations: analyzer.obligations,
+        counterexamples: analyzer.counterexamples,
         synthesized_ensures,
         loop_invariants: analyzer.loop_invariants,
         recommended_tactic,
@@ -1925,6 +2053,7 @@ pub struct VerificationCertificate {
     pub total_obligations: usize,
     pub discharged_obligations: usize,
     pub unproven_obligations: usize,
+    pub total_counterexamples: usize,
     pub total_paths_explored: usize,
     pub certificate_sha256: String,
 }
@@ -1934,9 +2063,18 @@ pub fn analyze_module(module: &Module) -> VerificationCertificate {
     for f in &module.functions {
         functions.push(analyze_function(module, f));
     }
+    for imp in &module.impls {
+        if imp.trait_name.as_deref() == Some("Model") {
+            continue;
+        }
+        for m in &imp.methods {
+            functions.push(analyze_function_scoped(module, m, Some(&imp.target_type)));
+        }
+    }
     let total_obligations: usize = functions.iter().map(|f| f.obligations.len()).sum();
     let discharged_obligations: usize = functions.iter().map(|f| f.discharged_count()).sum();
     let unproven_obligations = total_obligations - discharged_obligations;
+    let total_counterexamples: usize = functions.iter().map(|f| f.counterexamples.len()).sum();
     let total_paths_explored: usize = functions.iter().map(|f| f.paths_explored).sum();
 
     let mut payload = format!(
@@ -1959,6 +2097,7 @@ pub fn analyze_module(module: &Module) -> VerificationCertificate {
         total_obligations,
         discharged_obligations,
         unproven_obligations,
+        total_counterexamples,
         total_paths_explored,
         certificate_sha256,
     }
@@ -1968,7 +2107,7 @@ impl VerificationCertificate {
     pub fn format_summary(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
-            "RattleBridge Formal Analysis Certificate (v1.1.0) — `{}`\n",
+            "RattleBridge Formal Analysis Certificate (v1.2.0) — `{}`\n",
             self.module_name
         ));
         out.push_str("════════════════════════════════════════════════════════\n");
@@ -2008,6 +2147,15 @@ impl VerificationCertificate {
                 };
                 out.push_str(&format!("    [{tag}] {} @ {}\n", ob.kind, ob.expr_desc));
             }
+            for cw in &f.counterexamples {
+                let assigns: Vec<String> = cw.assignments.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+                out.push_str(&format!(
+                    "    [COUNTEREXAMPLE] {} => {} ({})\n",
+                    cw.obligation,
+                    assigns.join(", "),
+                    cw.trigger
+                ));
+            }
         }
         out
     }
@@ -2039,15 +2187,29 @@ impl VerificationCertificate {
                         )
                     })
                     .collect();
+                let cws: Vec<String> = f
+                    .counterexamples
+                    .iter()
+                    .map(|cw| {
+                        let asg: Vec<String> = cw.assignments.iter().map(|(k, v)| format!("\"{}={}\"", esc(k), v)).collect();
+                        format!(
+                            "{{\"obligation\":\"{}\",\"trigger\":\"{}\",\"assignments\":[{}]}}",
+                            esc(&cw.obligation),
+                            esc(&cw.trigger),
+                            asg.join(",")
+                        )
+                    })
+                    .collect();
                 format!(
-                    "{{\"name\":\"{}\",\"tactic\":\"{}\",\"paths\":{},\"discharged\":{},\"unproven\":{},\"ensures\":[{}],\"loop_invariants\":[{}]}}",
+                    "{{\"name\":\"{}\",\"tactic\":\"{}\",\"paths\":{},\"discharged\":{},\"unproven\":{},\"ensures\":[{}],\"loop_invariants\":[{}],\"counterexamples\":[{}]}}",
                     esc(&f.name),
                     esc(&f.recommended_tactic),
                     f.paths_explored,
                     f.discharged_count(),
                     f.unproven_count(),
                     ens.join(","),
-                    invs.join(",")
+                    invs.join(","),
+                    cws.join(",")
                 )
             })
             .collect();
@@ -2332,5 +2494,103 @@ mod tests {
         assert_eq!(fa.loop_invariants.len(), 1);
         assert_eq!(fa.loop_invariants[0].induction_var, "i");
         assert_eq!(fa.loop_invariants[0].measure_expr, "64 - now.i");
+    }
+
+    #[test]
+    fn synthesizes_concrete_counterexample_witness_for_div_by_zero_and_shift() {
+        let f = Function {
+            id: FunctionId(0),
+            visibility: Visibility::Public,
+            name: "buggy_math".to_string(),
+            generics: vec![],
+            receiver: ReceiverKind::None,
+            is_unsafe: false,
+            is_const: false,
+            is_extern_c: false,
+            parameters: vec![
+                Parameter { id: ValueId(0), name: "x".to_string(), mutable: false, ty: Type::u64() },
+                Parameter { id: ValueId(1), name: "d".to_string(), mutable: false, ty: Type::u64() },
+                Parameter { id: ValueId(2), name: "s".to_string(), mutable: false, ty: Type::u64() },
+            ],
+            return_type: Type::u64(),
+            contracts: FunctionContracts::default(),
+            body: vec![Stmt::TailExpr(Expr::Binary {
+                op: BinaryOperator::Divide,
+                left: Box::new(Expr::Binary {
+                    op: BinaryOperator::ShiftRight,
+                    left: Box::new(Expr::Var("x".to_string())),
+                    right: Box::new(Expr::Var("s".to_string())),
+                    overflow: OverflowBehavior::Panic,
+                }),
+                right: Box::new(Expr::Var("d".to_string())),
+                overflow: OverflowBehavior::Panic,
+            })],
+            low_ir: None,
+        };
+        let mut module = Module { name: "ce_test".to_string(), ..Default::default() };
+        module.functions.push(f);
+        let cert = analyze_module(&module);
+        assert_eq!(cert.total_counterexamples, 2);
+        let cws = &cert.functions[0].counterexamples;
+        assert!(cws.iter().any(|c| c.obligation == "div_by_zero" && c.assignments.contains(&("d".to_string(), 0))));
+        assert!(cws.iter().any(|c| c.obligation == "shift_in_bounds" && c.assignments.contains(&("s".to_string(), 64))));
+    }
+
+    #[test]
+    fn analyzes_impl_methods_with_struct_fields_and_relational_guard() {
+        let mut module = Module { name: "ring_test".to_string(), ..Default::default() };
+        module.structs.push(rb_ir::StructDef {
+            id: rb_ir::TypeId(0),
+            visibility: Visibility::Public,
+            name: "RingBuf".to_string(),
+            generics: vec![],
+            is_tuple: false,
+            repr: rb_ir::ReprKind::C,
+            derives: vec![],
+            fields: vec![
+                rb_ir::FieldDef { visibility: Visibility::Public, name: "head".to_string(), ty: Type::u64() },
+                rb_ir::FieldDef { visibility: Visibility::Public, name: "tail".to_string(), ty: Type::u64() },
+            ],
+            ghost_fields: vec![],
+        });
+        module.impls.push(rb_ir::ImplBlock {
+            generics: vec![],
+            trait_name: None,
+            target_type: "RingBuf".to_string(),
+            methods: vec![Function {
+                id: FunctionId(0),
+                visibility: Visibility::Public,
+                name: "available".to_string(),
+                generics: vec![],
+                receiver: ReceiverKind::Ref,
+                is_unsafe: false,
+                is_const: false,
+                is_extern_c: false,
+                parameters: vec![],
+                return_type: Type::u64(),
+                contracts: FunctionContracts::default(),
+                body: vec![Stmt::TailExpr(Expr::If {
+                    condition: Box::new(Expr::Binary {
+                        op: BinaryOperator::Less,
+                        left: Box::new(Expr::Field { base: Box::new(Expr::Var("self".to_string())), field: "head".to_string() }),
+                        right: Box::new(Expr::Field { base: Box::new(Expr::Var("self".to_string())), field: "tail".to_string() }),
+                        overflow: OverflowBehavior::Panic,
+                    }),
+                    then_branch: vec![Stmt::TailExpr(Expr::Literal(Literal::Unsigned(0)))],
+                    else_branch: Some(vec![Stmt::TailExpr(Expr::Binary {
+                        op: BinaryOperator::Subtract,
+                        left: Box::new(Expr::Field { base: Box::new(Expr::Var("self".to_string())), field: "head".to_string() }),
+                        right: Box::new(Expr::Field { base: Box::new(Expr::Var("self".to_string())), field: "tail".to_string() }),
+                        overflow: OverflowBehavior::Panic,
+                    })]),
+                })],
+                low_ir: None,
+            }],
+            ghost_defs: vec![],
+        });
+        let cert = analyze_module(&module);
+        let m = cert.functions.iter().find(|f| f.name == "RingBuf::available").unwrap();
+        assert_eq!(m.discharged_count(), 1);
+        assert_eq!(m.unproven_count(), 0);
     }
 }

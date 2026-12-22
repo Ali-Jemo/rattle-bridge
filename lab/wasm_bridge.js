@@ -1,4 +1,4 @@
-// RattleBridge v1.1.0 — Universal WebAssembly Bridge (Browser & Node.js)
+// RattleBridge v1.2.0 — Universal WebAssembly Bridge (Browser & Node.js)
 // Loads the real Rust `rb-wasm` binary (`rattle_bridge.wasm`) with zero external deps.
 
 (function (globalScope) {
