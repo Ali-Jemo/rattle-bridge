@@ -8,9 +8,9 @@
 [![Rust](https://img.shields.io/badge/rust-stable%201.97%2B-orange)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-34%20Rust%20%C2%B7%2024%20Lab%20%C2%B7%2010%20WASM-success)](#verification-status)
+[![Tests](https://img.shields.io/badge/tests-58%20Rust%20%C2%B7%2024%20Lab%20%C2%B7%2010%20WASM-success)](#verification-status)
 
-[Quick start](#quick-start) · [How it works](#how-it-works) · [CLI reference](#cli-reference) · [Verification](#verification-status) · [Limitations](#scope--limitations)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [CLI reference](#cli-reference) · [Verification](#verification-status) · [Architecture](docs/ARCHITECTURE.md) · [Limitations](#scope--limitations)
 
 </div>
 
@@ -88,7 +88,7 @@ cd rattle-bridge
 ```
 
 ```bash
-# 34 Rust unit/E2E tests across 13 crates (zero warnings)
+# 58 Rust unit/E2E tests across 13 crates (zero warnings)
 cargo test --workspace --all-targets
 
 # WebAssembly engine + interactive Lab suites
@@ -223,8 +223,20 @@ Rust:
 
 - Evaluates original and translated RBIR side by side.
 - Combines boundary vectors with adversarial inputs from symbolic path environments.
-- Reports the vector count, mismatch count, and certificate hash.
+- Reports candidate/verified/unsupported function counts and supported/unsupported vector counts.
 - Current examples verify with **0 semantic mismatches**.
+
+Verdicts are coverage-aware:
+
+| Verdict | Meaning | Exit |
+|---|---|---|
+| `EQUIVALENT (PASS)` | All functions/vectors covered, zero mismatches | 0 |
+| `PARTIAL (VERIFIED FUNCTIONS EQUIVALENT)` | Verified functions match; some unsupported coverage | 0 |
+| `INCONCLUSIVE (NO COVERAGE)` | Nothing supported was executed | 1 |
+| `DIVERGENCE DETECTED (FAIL)` | At least one semantic mismatch | 1 |
+
+Unsupported evaluation outcomes never count as matches. Signed-only modules currently report
+`INCONCLUSIVE` rather than a false pass; see the [architecture notes](docs/ARCHITECTURE.md#signed-code-policy).
 
 > **Note:** Direction A produces Bazel/AnTT artifacts aligned with Rattle's format. Full
 > kernel-checked compilation requires an external Rattle + AnTT toolchain; the repository validates
@@ -265,6 +277,7 @@ Additional assets:
 ├── lab/               # Browser Lab + WASM suites
 ├── compatibility/     # Rattle compatibility library
 ├── targets/           # Capability profiles
+├── docs/              # Architecture and design notes
 └── .github/workflows/ # CI + GitHub Pages
 ```
 
@@ -276,7 +289,8 @@ Tested on a 4-core Linux container with stable Rust 1.97, nightly Rust 1.98, and
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace | `cargo test --workspace --all-targets` | **34/34 pass**, 0 warnings |
+| Rust workspace | `cargo test --workspace --all-targets` | **58/58 pass**, 0 warnings |
+| CLI matrix + parser fuzz | `crates/*/tests/` | 13 integration/fuzz tests |
 | Interactive Lab | `node lab/test_suite.js` | **24/24 pass** |
 | WASM engine | `node lab/test_wasm.js` | **10/10 pass** |
 | Example proofs | `rbridge prove` on all 7 examples | PASS |
@@ -296,8 +310,8 @@ Release profile with fat LTO, measured on the environment above:
 
 | Metric | Measured |
 |---|---|
-| Turbo warm pass (7 examples) | 3.1–4.9 ms · ~90K–116K lines/sec |
-| Cold full pipeline (361 vectors) | 20–56 ms |
+| Turbo warm pass (7 examples) | 2.4–4.9 ms · ~90K–147K lines/sec |
+| Cold full pipeline (361 vectors) | 15–56 ms |
 | Native CLI binary | 1.4 MB |
 | WASM engine | 687 KB |
 
@@ -343,6 +357,9 @@ the browser Lab from `lab/`.
   compilation depends on the external Rattle + AnTT toolchain.
 - **Static analysis is conservative.** Unproven obligations are reported with counterexamples and
   complement, rather than replace, differential testing.
+- **Signed arithmetic is fail-closed.** Signed functions receive a
+  `signed_arithmetic_unsupported` obligation and are not verified until signed interval semantics
+  land. Unsupported functions produce `PARTIAL` or `INCONCLUSIVE`, never a false `PASS`.
 - **Prebuilt WASM.** Rebuild `lab/rattle_bridge.wasm` after changing compiler crates; the browser
   Lab does not compile Rust on demand.
 - **Performance is hardware-dependent.** Use `rbridge bench` on your target rather than relying on

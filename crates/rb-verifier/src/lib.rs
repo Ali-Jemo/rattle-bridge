@@ -38,6 +38,13 @@ pub enum EvalValue {
     Array(Vec<EvalValue>),
     Tuple(Vec<EvalValue>),
     Panic(String),
+    Unsupported(String),
+}
+
+impl EvalValue {
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, EvalValue::Unsupported(_))
+    }
 }
 
 impl fmt::Display for EvalValue {
@@ -60,6 +67,7 @@ impl fmt::Display for EvalValue {
                 write!(f, "({})", parts.join(", "))
             }
             EvalValue::Panic(msg) => write!(f, "PANIC({msg})"),
+            EvalValue::Unsupported(msg) => write!(f, "UNSUPPORTED({msg})"),
         }
     }
 }
@@ -98,7 +106,7 @@ impl<'a> Evaluator<'a> {
     fn tick(&mut self) -> Result<(), EvalValue> {
         self.steps += 1;
         if self.steps > self.max_steps {
-            Err(EvalValue::Panic("step_budget_exceeded".to_string()))
+            Err(EvalValue::Unsupported("step_budget_exceeded".to_string()))
         } else {
             Ok(())
         }
@@ -377,7 +385,7 @@ impl<'a> Evaluator<'a> {
                         {
                             res
                         } else {
-                            Err(EvalValue::Panic(format!("missing_method:{method}")))
+                            Err(EvalValue::Unsupported(format!("missing_method:{method}")))
                         }
                     }
                 }
@@ -418,7 +426,7 @@ impl<'a> Evaluator<'a> {
                 let (_, res) = self.eval_block(stmts, &mut local)?;
                 Ok(res)
             }
-            _ => Err(EvalValue::Panic("unsupported_eval_expr".to_string())),
+            _ => Err(EvalValue::Unsupported("unsupported_eval_expr".to_string())),
         }
     }
 
@@ -595,7 +603,7 @@ impl<'a> Evaluator<'a> {
             .functions
             .iter()
             .find(|f| f.name == name)
-            .ok_or_else(|| EvalValue::Panic(format!("missing_fn:{name}")))?;
+            .ok_or_else(|| EvalValue::Unsupported(format!("missing_fn:{name}")))?;
         let mut env = HashMap::new();
         for (p, v) in func.parameters.iter().zip(args.iter()) {
             env.insert(p.name.clone(), v.clone());
@@ -620,7 +628,7 @@ impl<'a> Evaluator<'a> {
             .filter(|imp| imp.target_type == struct_name)
             .flat_map(|imp| imp.methods.iter())
             .find(|m| m.name == method_name)
-            .ok_or_else(|| EvalValue::Panic(format!("missing_method:{struct_name}::{method_name}")))?;
+            .ok_or_else(|| EvalValue::Unsupported(format!("missing_method:{struct_name}::{method_name}")))?;
 
         let mut env = HashMap::new();
         env.insert("self".to_string(), self_val.clone());
@@ -667,35 +675,86 @@ pub struct DiffCaseResult {
     pub matched: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationVerdict {
+    Pass,
+    PartialUnsupported,
+    Inconclusive,
+    Divergence,
+}
+
+impl VerificationVerdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            VerificationVerdict::Pass => "EQUIVALENT (PASS)",
+            VerificationVerdict::PartialUnsupported => {
+                "PARTIAL (VERIFIED FUNCTIONS EQUIVALENT)"
+            }
+            VerificationVerdict::Inconclusive => "INCONCLUSIVE (NO COVERAGE)",
+            VerificationVerdict::Divergence => "DIVERGENCE DETECTED (FAIL)",
+        }
+    }
+}
+
+impl fmt::Display for VerificationVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DifferentialReport {
     pub module_name: String,
+    pub candidate_functions: usize,
     pub functions_verified: usize,
+    pub unsupported_functions: usize,
     pub total_vectors: usize,
+    pub supported_vectors: usize,
+    pub unsupported_vectors: usize,
     pub adversarial_vectors: usize,
     pub mismatches: usize,
     pub discharged_obligations: usize,
     pub total_obligations: usize,
     pub certificate_sha256: String,
+    pub verdict: VerificationVerdict,
     pub cases: Vec<DiffCaseResult>,
 }
 
 impl DifferentialReport {
+    pub fn is_pass(&self) -> bool {
+        self.verdict == VerificationVerdict::Pass
+    }
+
+    pub fn is_success(&self) -> bool {
+        matches!(
+            self.verdict,
+            VerificationVerdict::Pass | VerificationVerdict::PartialUnsupported
+        )
+    }
+
+    pub fn passed(&self) -> bool {
+        self.is_pass()
+    }
+
     pub fn format_summary(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!("RattleBridge Differential Verification — `{}`\n", self.module_name));
         out.push_str("────────────────────────────────────────────────────\n");
+        out.push_str(&format!("Candidate functions:  {}\n", self.candidate_functions));
         out.push_str(&format!("Functions verified:   {}\n", self.functions_verified));
+        out.push_str(&format!("Unsupported functions: {}\n", self.unsupported_functions));
         out.push_str(&format!("Test vectors run:     {} ({} adversarial)\n", self.total_vectors, self.adversarial_vectors));
+        out.push_str(&format!("Supported vectors:    {}\n", self.supported_vectors));
+        out.push_str(&format!("Unsupported vectors:  {}\n", self.unsupported_vectors));
         out.push_str(&format!("Proof obligations:    {}/{} statically discharged\n", self.discharged_obligations, self.total_obligations));
         out.push_str(&format!("Certificate SHA-256:  {}\n", self.certificate_sha256));
         out.push_str(&format!("Semantic mismatches:  {}\n", self.mismatches));
-        out.push_str(&format!(
-            "Verdict:              {}\n",
-            if self.mismatches == 0 { "EQUIVALENT (PASS)" } else { "DIVERGENCE DETECTED (FAIL)" }
-        ));
+        out.push_str(&format!("Verdict:              {}\n", self.verdict.label()));
         for c in &self.cases {
-            if !c.matched {
+            if !c.matched
+                && !c.rust_output.is_unsupported()
+                && !c.rattle_output.is_unsupported()
+            {
                 out.push_str(&format!(
                     "  [MISMATCH] {}({:?}): Rust={} vs Rattle={}\n",
                     c.function, c.inputs, c.rust_output, c.rattle_output
@@ -783,16 +842,23 @@ fn run_differential_comparison(
 ) -> DifferentialReport {
     let cert = rb_analysis::analyze_module(source_mod);
     let mut cases = Vec::new();
+    let mut candidate_functions = 0usize;
     let mut functions_verified = 0usize;
+    let mut unsupported_functions = 0usize;
+    let mut total_vectors = 0usize;
+    let mut supported_vectors = 0usize;
+    let mut unsupported_vectors = 0usize;
     let mut adversarial_vectors = 0usize;
     let mut mismatches = 0usize;
 
     // 1. Verify top-level pure scalar functions (default + branch-guided adversarial vectors)
     for f in &source_mod.functions {
+        candidate_functions += 1;
         if !is_scalar_u64_fn(f) {
+            unsupported_functions += 1;
             continue;
         }
-        functions_verified += 1;
+        let mut function_supported_vectors = 0usize;
         let mut vectors = default_vectors(f.parameters.len());
         if let Some(fa) = cert.functions.iter().find(|fa| fa.name == f.name) {
             for adv in &fa.adversarial_vectors {
@@ -819,9 +885,17 @@ fn run_differential_comparison(
         for vec_in in vectors {
             let rust_out = eval_function(rust_mod, &f.name, &vec_in);
             let rattle_out = eval_function(rattle_mod, &f.name, &vec_in);
-            let matched = rust_out == rattle_out;
-            if !matched {
-                mismatches += 1;
+            let supported = !rust_out.is_unsupported() && !rattle_out.is_unsupported();
+            let matched = supported && rust_out == rattle_out;
+            total_vectors += 1;
+            if supported {
+                supported_vectors += 1;
+                function_supported_vectors += 1;
+                if !matched {
+                    mismatches += 1;
+                }
+            } else {
+                unsupported_vectors += 1;
             }
             cases.push(DiffCaseResult {
                 function: f.name.clone(),
@@ -831,6 +905,11 @@ fn run_differential_comparison(
                 matched,
             });
         }
+        if function_supported_vectors > 0 {
+            functions_verified += 1;
+        } else {
+            unsupported_functions += 1;
+        }
     }
 
     // 2. Verify `impl` methods on scalar-field structs
@@ -838,26 +917,35 @@ fn run_differential_comparison(
         if imp.trait_name.as_deref() == Some("Model") {
             continue;
         }
-        let Some(sdef) = source_mod.structs.iter().find(|s| s.name == imp.target_type) else {
-            continue;
-        };
-        let self_vecs = default_struct_vectors(sdef);
-        if self_vecs.is_empty() {
-            continue;
-        }
+        let sdef = source_mod
+            .structs
+            .iter()
+            .find(|s| s.name == imp.target_type);
+        let self_vecs = sdef.map(default_struct_vectors).unwrap_or_default();
         for m in &imp.methods {
-            if !is_verifiable_impl_method(m) {
+            candidate_functions += 1;
+            if sdef.is_none() || self_vecs.is_empty() || !is_verifiable_impl_method(m) {
+                unsupported_functions += 1;
                 continue;
             }
-            functions_verified += 1;
+            let sdef = sdef.expect("checked above");
+            let mut function_supported_vectors = 0usize;
             let param_vecs = default_vectors(m.parameters.len());
             for sv in &self_vecs {
                 for pv in &param_vecs {
                     let rust_out = eval_method(rust_mod, &sdef.name, &m.name, sv, pv);
                     let rattle_out = eval_method(rattle_mod, &sdef.name, &m.name, sv, pv);
-                    let matched = rust_out == rattle_out;
-                    if !matched {
-                        mismatches += 1;
+                    let supported = !rust_out.is_unsupported() && !rattle_out.is_unsupported();
+                    let matched = supported && rust_out == rattle_out;
+                    total_vectors += 1;
+                    if supported {
+                        supported_vectors += 1;
+                        function_supported_vectors += 1;
+                        if !matched {
+                            mismatches += 1;
+                        }
+                    } else {
+                        unsupported_vectors += 1;
                     }
                     let mut all_inputs = vec![sv.clone()];
                     all_inputs.extend(pv.iter().cloned());
@@ -870,18 +958,38 @@ fn run_differential_comparison(
                     });
                 }
             }
+            if function_supported_vectors > 0 {
+                functions_verified += 1;
+            } else {
+                unsupported_functions += 1;
+            }
         }
     }
 
+    let verdict = if mismatches > 0 {
+        VerificationVerdict::Divergence
+    } else if functions_verified == 0 || total_vectors == 0 || supported_vectors == 0 {
+        VerificationVerdict::Inconclusive
+    } else if unsupported_functions > 0 || unsupported_vectors > 0 {
+        VerificationVerdict::PartialUnsupported
+    } else {
+        VerificationVerdict::Pass
+    };
+
     DifferentialReport {
         module_name: module_name.to_string(),
+        candidate_functions,
         functions_verified,
-        total_vectors: cases.len(),
+        unsupported_functions,
+        total_vectors,
+        supported_vectors,
+        unsupported_vectors,
         adversarial_vectors,
         mismatches,
         discharged_obligations: cert.discharged_obligations,
         total_obligations: cert.total_obligations,
         certificate_sha256: cert.certificate_sha256,
+        verdict,
         cases,
     }
 }
@@ -1080,5 +1188,135 @@ pub fn sum_first_three(a: u64, b: u64) -> u64 {
             eval_function(&module, "sum_first_three", &[EvalValue::Uint(3), EvalValue::Uint(5)]),
             EvalValue::Uint(16)
         );
+    }
+
+    #[test]
+    fn signed_only_module_is_inconclusive_and_not_passed() {
+        let src = r#"
+#![no_std]
+
+pub fn identity(x: i64) -> i64 {
+    x
+}
+
+pub fn add_one(x: i64) -> i64 {
+    x + 1
+}
+"#;
+        let report = differential_verify_rust_to_rattle("signed_only", src).unwrap();
+        assert_eq!(report.candidate_functions, 2);
+        assert_eq!(report.functions_verified, 0);
+        assert_eq!(report.unsupported_functions, 2);
+        assert_eq!(report.total_vectors, 0);
+        assert_eq!(report.verdict, VerificationVerdict::Inconclusive);
+        assert!(!report.is_pass());
+        assert!(!report.is_success());
+        assert!(report.format_summary().contains("INCONCLUSIVE (NO COVERAGE)"));
+    }
+
+    #[test]
+    fn empty_module_is_inconclusive_and_not_passed() {
+        let report = differential_verify_rust_to_rattle("empty", "#![no_std]\n").unwrap();
+        assert_eq!(report.candidate_functions, 0);
+        assert_eq!(report.functions_verified, 0);
+        assert_eq!(report.total_vectors, 0);
+        assert_eq!(report.verdict, VerificationVerdict::Inconclusive);
+        assert!(!report.is_pass());
+        assert!(!report.is_success());
+    }
+
+    #[test]
+    fn normal_u64_module_is_fully_covered_and_passes() {
+        let src = r#"
+#![no_std]
+
+pub fn add_one(x: u64) -> u64 {
+    x + 1
+}
+"#;
+        let report = differential_verify_rust_to_rattle("add_one", src).unwrap();
+        assert_eq!(report.candidate_functions, 1);
+        assert_eq!(report.functions_verified, 1);
+        assert_eq!(report.unsupported_functions, 0);
+        assert!(report.total_vectors > 0);
+        assert_eq!(report.supported_vectors, report.total_vectors);
+        assert_eq!(report.unsupported_vectors, 0);
+        assert_eq!(report.mismatches, 0);
+        assert_eq!(report.verdict, VerificationVerdict::Pass);
+        assert!(report.is_pass());
+        assert!(report.is_success());
+    }
+
+    #[test]
+    fn unsupported_evaluator_outcome_is_not_counted_as_a_match() {
+        let src = r#"
+#![no_std]
+
+pub fn via_closure(x: u64) -> u64 {
+    let add_one = |y: u64| y + 1;
+    add_one(x)
+}
+"#;
+        let report = differential_verify_rust_to_rattle("closure", src).unwrap();
+        assert_eq!(report.candidate_functions, 1);
+        assert_eq!(report.functions_verified, 0);
+        assert_eq!(report.unsupported_functions, 1);
+        assert!(report.total_vectors > 0);
+        assert_eq!(report.supported_vectors, 0);
+        assert_eq!(report.unsupported_vectors, report.total_vectors);
+        assert_eq!(report.mismatches, 0);
+        assert!(report.cases.iter().all(|case| !case.matched));
+        assert!(!report.is_pass());
+        assert!(!report.is_success());
+    }
+
+    #[test]
+    fn mixed_supported_and_unsupported_module_is_partial_success() {
+        let src = r#"
+#![no_std]
+
+pub fn add_one(x: u64) -> u64 {
+    x + 1
+}
+
+pub fn signed_identity(x: i64) -> i64 {
+    x
+}
+"#;
+        let report = differential_verify_rust_to_rattle("mixed", src).unwrap();
+        assert_eq!(report.candidate_functions, 2);
+        assert_eq!(report.functions_verified, 1);
+        assert_eq!(report.unsupported_functions, 1);
+        assert!(report.supported_vectors > 0);
+        assert_eq!(report.unsupported_vectors, 0);
+        assert_eq!(report.mismatches, 0);
+        assert_eq!(report.verdict, VerificationVerdict::PartialUnsupported);
+        assert!(report.is_success());
+        assert!(!report.is_pass());
+        assert!(report
+            .format_summary()
+            .contains("PARTIAL (VERIFIED FUNCTIONS EQUIVALENT)"));
+    }
+
+    #[test]
+    fn identical_runtime_panics_remain_supported_matches() {
+        let src = r#"
+#![no_std]
+
+pub fn divide_ten(divisor: u64) -> u64 {
+    10 / divisor
+}
+"#;
+        let report = differential_verify_rust_to_rattle("divide_ten", src).unwrap();
+        assert!(report.is_pass());
+        let zero_case = report
+            .cases
+            .iter()
+            .find(|case| case.inputs == vec![EvalValue::Uint(0)])
+            .expect("default vectors include zero");
+        assert_eq!(zero_case.rust_output, EvalValue::Panic("div_by_zero".to_string()));
+        assert_eq!(zero_case.rust_output, zero_case.rattle_output);
+        assert!(zero_case.matched);
+        assert_eq!(report.unsupported_vectors, 0);
     }
 }

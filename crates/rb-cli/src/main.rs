@@ -295,9 +295,14 @@ fn cmd_verify(path: &Path) -> BridgeResult<()> {
         differential_verify_rust_to_rattle(mod_name, &source)?
     };
     println!("{}", report.format_summary());
-    if report.mismatches > 0 {
+    if !report.is_success() {
         return Err(BridgeError::new(format!(
-            "differential verification failed with {} semantic mismatch(es)",
+            "differential verification did not pass: {} ({} verified, {} unsupported functions; {} supported, {} unsupported vectors; {} mismatches)",
+            report.verdict,
+            report.functions_verified,
+            report.unsupported_functions,
+            report.supported_vectors,
+            report.unsupported_vectors,
             report.mismatches
         )));
     }
