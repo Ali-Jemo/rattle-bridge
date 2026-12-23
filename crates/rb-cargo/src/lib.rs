@@ -181,6 +181,14 @@ pub fn convert_project(
             project_dir.display()
         ))
     })?;
+    let root_source = fs::read_to_string(&root_path)
+        .map_err(|e| BridgeError::new(format!("read {}: {e}", root_path.display())))?;
+    if root_source.trim().is_empty() {
+        return Err(BridgeError::new(format!(
+            "input file is empty: {}",
+            root_path.display()
+        )));
+    }
 
     let is_binary = root_path
         .file_stem()
@@ -246,7 +254,7 @@ pub fn convert_project(
     }
 
     // Phase 2: Parallel multi-core lowering, validation & codegen via std::thread::scope!
-    let compile_one = |(stem, path, mut module): (String, PathBuf, rb_ir::Module)| -> BridgeResult<(Vec<Diagnostic>, GeneratedFile)> {
+    let compile_one = |(stem, path, mut module): (String, PathBuf, rb_ir::Module)| -> BridgeResult<(Vec<Diagnostic>, GeneratedFile, rb_ir::Module)> {
         let parent_dir = path.parent().unwrap_or(&src_dir);
         let mut passes: Vec<Box<dyn CompilerPass>> = Vec::new();
         passes.push(Box::new(IncludeBytesMaterializerPass::new(parent_dir)));
@@ -298,10 +306,11 @@ pub fn convert_project(
                 path: format!("src/{stem}.{ext}"),
                 content: code,
             },
+            module,
         ))
     };
 
-    let compiled_results: Vec<BridgeResult<(Vec<Diagnostic>, GeneratedFile)>> = if discovered.len() > 1 {
+    let compiled_results: Vec<BridgeResult<(Vec<Diagnostic>, GeneratedFile, rb_ir::Module)>> = if discovered.len() > 1 {
         std::thread::scope(|s| {
             let handles: Vec<_> = discovered
                 .into_iter()
@@ -316,27 +325,32 @@ pub fn convert_project(
         discovered.into_iter().map(compile_one).collect()
     };
 
+    let mut lowered_modules = Vec::new();
     for res in compiled_results {
-        let (mut diags, file) = res?;
+        let (mut diags, file, module) = res?;
         all_diagnostics.append(&mut diags);
         generated_files.push(file);
+        lowered_modules.push(module);
         modules_converted += 1;
     }
 
-    // Emit project build manifest (BUILD.bazel + AnTT stubs for Rattle, or Cargo.toml for Rust)
-    let stub_mod = rb_ir::Module {
+    // Emit project build manifest (BUILD.bazel + AnTT proofs for Rattle, or Cargo.toml for Rust)
+    let mut project_mod = rb_ir::Module {
         name: manifest.name.clone(),
         no_std: root_no_std,
         is_binary,
         ..Default::default()
     };
+    for module in &lowered_modules {
+        project_mod.functions.extend(module.functions.iter().cloned());
+    }
     if opts.to_rust {
         generated_files.push(GeneratedFile {
             path: "Cargo.toml".to_string(),
-            content: rust_backend.emit_cargo_toml(&stub_mod),
+            content: rust_backend.emit_cargo_toml(&project_mod),
         });
     } else {
-        let mut bazel = rattle_backend.emit_build_bazel(&stub_mod);
+        let mut bazel = rattle_backend.emit_build_bazel(&project_mod);
         if !manifest.features.is_empty() {
             bazel.push_str(&format!(
                 "# Detected Cargo features: {}\n",
@@ -359,12 +373,18 @@ pub fn convert_project(
         if opts.plain_rattle {
             generated_files.push(GeneratedFile {
                 path: "specs/Lib.antt".to_string(),
-                content: rattle_backend.emit_specs_lib_antt(&stub_mod),
+                content: rattle_backend.emit_specs_lib_antt(&project_mod),
             });
             generated_files.push(GeneratedFile {
                 path: "proofs/Lib.antt".to_string(),
-                content: rattle_backend.emit_proofs_lib_antt(&stub_mod),
+                content: rattle_backend.emit_proofs_lib_antt(&project_mod),
             });
+            if let Some(inv) = rattle_backend.emit_invariants_antt(&project_mod) {
+                generated_files.push(GeneratedFile {
+                    path: "proofs/Invariants.antt".to_string(),
+                    content: inv,
+                });
+            }
         }
     }
 
@@ -417,5 +437,48 @@ bitflags = "2.6"
         assert_eq!(m.edition, "2021");
         assert_eq!(m.features.len(), 2);
         assert!(m.dependencies.contains_key("bitflags"));
+    }
+
+    #[test]
+    fn emits_project_antt_proofs_and_module_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "rb-project-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"proof-proj\"\nversion = \"0.3.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            "#![no_std]\n\npub fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n",
+        )
+        .unwrap();
+
+        let opts = ProjectConvertOptions {
+            plain_rattle: true,
+            ..Default::default()
+        };
+        let result = convert_project(&dir, &opts).unwrap();
+        let proof = result
+            .files
+            .iter()
+            .find(|f| f.path == "proofs/Lib.antt")
+            .expect("project proofs/Lib.antt missing");
+        assert!(proof.content.contains("returns = λ known."));
+        assert!(proof.content.contains("pub add"));
+        let module_bazel = result
+            .files
+            .iter()
+            .find(|f| f.path == "MODULE.bazel")
+            .expect("project MODULE.bazel missing");
+        assert!(module_bazel.content.contains("version = \"0.3.0\""));
     }
 }

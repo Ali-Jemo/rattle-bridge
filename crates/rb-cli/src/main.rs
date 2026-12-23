@@ -49,6 +49,68 @@ fn print_usage() {
     );
 }
 
+fn print_command_usage(command: &str) {
+    let usage = match command {
+        "convert" => "usage: rbridge convert <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let|--no-lower-if-let] [--monomorphize] [--fold-consts|--no-fold-consts] [--synth-contracts] [--no-lower-packed] [--no-lower-unions] [--no-lower-static-mut] [--cache <dir>]",
+        "convert-project" => "usage: rbridge convert-project <cargo_dir> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let|--no-lower-if-let] [--monomorphize] [--fold-consts|--no-fold-consts] [--no-lower-packed] [--no-lower-unions] [--no-lower-static-mut]",
+        "prove" => "usage: rbridge prove <file.rs|file.rt> [--json]",
+        "bench" => "usage: rbridge bench",
+        "verify" => "usage: rbridge verify <file.rs|file.rt>",
+        "inspect" => "usage: rbridge inspect <file.rs|file.rt>",
+        "audit" => "usage: rbridge audit <file.rs|file.rt> [--caps <capabilities.toml>]",
+        "init" => "usage: rbridge init <dir>",
+        "cache-stats" => "usage: rbridge cache-stats [<cache_dir>]",
+        _ => "usage: rbridge <command> [args]",
+    };
+    eprintln!("{usage}");
+}
+
+fn wants_help(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--help" || arg == "-h")
+}
+
+fn validate_args(
+    args: &[String],
+    value_flags: &[&str],
+    bare_flags: &[&str],
+    max_positional: usize,
+) -> BridgeResult<()> {
+    let mut index = 0;
+    let mut positionals = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if value_flags.contains(&arg.as_str()) {
+            if index + 1 >= args.len() {
+                return Err(BridgeError::new(format!("flag `{arg}` requires a value")));
+            }
+            index += 2;
+        } else if bare_flags.contains(&arg.as_str()) {
+            index += 1;
+        } else if arg.starts_with('-') {
+            return Err(BridgeError::new(format!("unknown flag `{arg}`")));
+        } else {
+            positionals += 1;
+            if positionals > max_positional {
+                return Err(BridgeError::new(format!("unexpected argument `{arg}`")));
+            }
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_nonempty_input(path: &Path) -> BridgeResult<()> {
+    let source = fs::read_to_string(path)
+        .map_err(|e| BridgeError::new(format!("failed to read {}: {e}", path.display())))?;
+    if source.trim().is_empty() {
+        return Err(BridgeError::new(format!(
+            "input file is empty: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn select_frontend(path: &Path) -> Box<dyn Frontend> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rt") | Some("rattle") => Box::new(RattleFrontend::new()),
@@ -470,15 +532,27 @@ fn run() -> BridgeResult<()> {
 
     match args[0].as_str() {
         "inspect" => {
+            if wants_help(&args[1..]) {
+                print_command_usage("inspect");
+                return Ok(());
+            }
+            validate_args(&args[2..], &[], &[], 0)?;
             let file = args
                 .get(1)
                 .ok_or_else(|| BridgeError::new("usage: rbridge inspect <file>"))?;
+            ensure_nonempty_input(Path::new(file))?;
             cmd_inspect(Path::new(file))
         }
         "audit" => {
+            if wants_help(&args[1..]) {
+                print_command_usage("audit");
+                return Ok(());
+            }
+            validate_args(&args[2..], &["--caps"], &[], 0)?;
             let file = args
                 .get(1)
                 .ok_or_else(|| BridgeError::new("usage: rbridge audit <file> [--caps <path>]"))?;
+            ensure_nonempty_input(Path::new(file))?;
             let mut caps: Option<PathBuf> = None;
             let mut i = 2;
             while i < args.len() {
@@ -491,24 +565,66 @@ fn run() -> BridgeResult<()> {
             }
             cmd_audit(Path::new(file), caps.as_deref())
         }
-        "bench" => cmd_bench(),
+        "bench" => {
+            if wants_help(&args[1..]) {
+                print_command_usage("bench");
+                return Ok(());
+            }
+            validate_args(&args[1..], &[], &[], 0)?;
+            cmd_bench()
+        }
         "prove" => {
+            if wants_help(&args[1..]) {
+                print_command_usage("prove");
+                return Ok(());
+            }
+            validate_args(&args[2..], &[], &["--json"], 0)?;
             let file = args
                 .get(1)
                 .ok_or_else(|| BridgeError::new("usage: rbridge prove <file.rs|file.rt> [--json]"))?;
+            ensure_nonempty_input(Path::new(file))?;
             let as_json = args.iter().skip(2).any(|a| a == "--json");
             cmd_prove(Path::new(file), as_json)
         }
         "verify" => {
+            if wants_help(&args[1..]) {
+                print_command_usage("verify");
+                return Ok(());
+            }
+            validate_args(&args[2..], &[], &[], 0)?;
             let file = args
                 .get(1)
                 .ok_or_else(|| BridgeError::new("usage: rbridge verify <file.rs>"))?;
+            ensure_nonempty_input(Path::new(file))?;
             cmd_verify(Path::new(file))
         }
         "convert" => {
+            if wants_help(&args[1..]) {
+                print_command_usage("convert");
+                return Ok(());
+            }
+            validate_args(
+                &args[2..],
+                &["--to", "--dialect", "--out", "--cache"],
+                &[
+                    "--dce",
+                    "--lower-try",
+                    "--lower-if-let",
+                    "--no-lower-if-let",
+                    "--monomorphize",
+                    "--fold-consts",
+                    "--no-fold-consts",
+                    "--synth-contracts",
+                    "--no-lower-packed",
+                    "--no-lower-unions",
+                    "--no-lower-static-mut",
+                ],
+                0,
+            )?;
             let file = args
                 .get(1)
                 .ok_or_else(|| BridgeError::new("usage: rbridge convert <file> [--to rattle|rust]"))?;
+            ensure_nonempty_input(Path::new(file))?;
             let input_path = Path::new(file);
             let default_target = match input_path.extension().and_then(|e| e.to_str()) {
                 Some("rt") | Some("rattle") => "rust",
@@ -518,6 +634,27 @@ fn run() -> BridgeResult<()> {
             cmd_convert(input_path, &flags)
         }
         "convert-project" => {
+            if wants_help(&args[1..]) {
+                print_command_usage("convert-project");
+                return Ok(());
+            }
+            validate_args(
+                &args[2..],
+                &["--to", "--dialect", "--out"],
+                &[
+                    "--dce",
+                    "--lower-try",
+                    "--lower-if-let",
+                    "--no-lower-if-let",
+                    "--monomorphize",
+                    "--fold-consts",
+                    "--no-fold-consts",
+                    "--no-lower-packed",
+                    "--no-lower-unions",
+                    "--no-lower-static-mut",
+                ],
+                0,
+            )?;
             let dir = args
                 .get(1)
                 .ok_or_else(|| BridgeError::new("usage: rbridge convert-project <dir> [--to rattle|rust]"))?;
@@ -525,12 +662,22 @@ fn run() -> BridgeResult<()> {
             cmd_convert_project(Path::new(dir), &flags)
         }
         "init" => {
+            if wants_help(&args[1..]) {
+                print_command_usage("init");
+                return Ok(());
+            }
+            validate_args(&args[2..], &[], &[], 0)?;
             let dir = args
                 .get(1)
                 .ok_or_else(|| BridgeError::new("usage: rbridge init <dir>"))?;
             cmd_init(Path::new(dir))
         }
         "cache-stats" => {
+            if wants_help(&args[1..]) {
+                print_command_usage("cache-stats");
+                return Ok(());
+            }
+            validate_args(&args[1..], &[], &[], 1)?;
             let dir = args
                 .get(1)
                 .map(PathBuf::from)
@@ -600,6 +747,7 @@ pub fn div_round_up(bytes: u64, unit: u64) -> u64 {
 
         let out = pipeline.compile_source("cap_kernel", rust_src).unwrap();
         let rt_src = &out.files[1].content;
+        assert!(out.files.iter().any(|f| f.path == "MODULE.bazel"));
         assert!(rt_src.contains("pub const PAGE_SIZE: u64 = 4096;"));
         assert!(rt_src.contains("pub fn write_limit(&mut self, value: u16)"));
         assert!(rt_src.contains("pub fn read_raw_u64(&self) -> u64"));
@@ -607,5 +755,41 @@ pub fn div_round_up(bytes: u64, unit: u64) -> u64 {
 
         let diff = differential_verify_rust_to_rattle("cap_kernel", rust_src).unwrap();
         assert_eq!(diff.mismatches, 0);
+    }
+
+    #[test]
+    fn rejects_unknown_flags_and_missing_values() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(validate_args(&args(&["--bogus"]), &[], &[], 0).is_err());
+        assert!(validate_args(&args(&["--to"]), &["--to"], &[], 0).is_err());
+        assert!(validate_args(&args(&["--to", "rust"]), &["--to"], &[], 0).is_ok());
+        assert!(validate_args(&args(&["extra"]), &[], &[], 0).is_err());
+    }
+
+    #[test]
+    fn preserves_no_mangle_through_rattle_round_trip() {
+        let rust_src = "#![no_std]\n\n#[no_mangle]\npub extern \"C\" fn kernel_entry(x: u64) -> u64 {\n    x\n}\n";
+        let module = RustFrontend::new()
+            .analyze_source("entry", rust_src)
+            .unwrap();
+        assert!(module.functions[0].is_no_mangle);
+        let rattle = RattleBackend::new(RattleEmissionMode::PlainRattle).emit_source(&module);
+        assert!(rattle.contains("#[no_mangle]"));
+        let round_tripped = RattleFrontend::new()
+            .analyze_source("entry", &rattle)
+            .unwrap();
+        assert!(round_tripped.functions[0].is_no_mangle);
+        let rust_out = RustBackend::new(true).emit_source(&round_tripped);
+        assert!(rust_out.contains("#[no_mangle]"));
+        assert!(rust_out.contains("extern \"C\" fn kernel_entry"));
+    }
+
+    #[test]
+    fn rejects_empty_input_files() {
+        let path =
+            std::env::temp_dir().join(format!("rb-empty-input-{}.rs", std::process::id()));
+        fs::write(&path, "  \n\t\n").unwrap();
+        assert!(ensure_nonempty_input(&path).is_err());
+        let _ = fs::remove_file(&path);
     }
 }

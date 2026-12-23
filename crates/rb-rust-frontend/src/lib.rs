@@ -342,6 +342,7 @@ struct ParsedAttrs {
     is_total: bool,
     never_panics: bool,
     unconfined: bool,
+    is_no_mangle: bool,
 }
 
 pub struct Parser<'a> {
@@ -763,6 +764,8 @@ impl<'a> Parser<'a> {
                 attrs.never_panics = true;
             } else if raw == "unconfined" {
                 attrs.unconfined = true;
+            } else if raw == "no_mangle" {
+                attrs.is_no_mangle = true;
             } else if let Some(inner) = raw.strip_prefix("derive(").and_then(|s| s.strip_suffix(')')) {
                 for item in inner.split(',') {
                     let trimmed = item.trim();
@@ -1247,6 +1250,7 @@ impl<'a> Parser<'a> {
         };
 
         self.skip_where_clause();
+        let is_no_mangle = attrs.is_no_mangle;
         let contracts = self.parse_contracts(attrs)?;
         let body = self.parse_block()?;
         let id = FunctionId(self.next_fn_id);
@@ -1261,6 +1265,7 @@ impl<'a> Parser<'a> {
             is_unsafe,
             is_const,
             is_extern_c,
+            is_no_mangle,
             parameters,
             return_type,
             contracts,

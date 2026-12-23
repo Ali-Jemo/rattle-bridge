@@ -653,6 +653,7 @@ pub struct Function {
     pub is_unsafe: bool,
     pub is_const: bool,
     pub is_extern_c: bool,
+    pub is_no_mangle: bool,
     pub parameters: Vec<Parameter>,
     pub return_type: Type,
     pub contracts: FunctionContracts,
@@ -1556,6 +1557,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+            is_no_mangle: false,
             parameters: vec![Parameter {
                 id: ValueId(0),
                 name: "x".to_string(),

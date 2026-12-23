@@ -82,6 +82,7 @@ fn build_le_reader_method(
         is_unsafe: false,
         is_const: false,
         is_extern_c: false,
+        is_no_mangle: false,
         parameters: Vec::new(),
         return_type: fty.clone(),
         contracts: FunctionContracts::default(),
@@ -143,6 +144,7 @@ fn build_le_writer_method(
         is_unsafe: false,
         is_const: false,
         is_extern_c: false,
+        is_no_mangle: false,
         parameters: vec![Parameter {
             id: ValueId(1),
             name: "value".to_string(),
@@ -2443,6 +2445,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+        is_no_mangle: false,
             parameters: vec![
                 Parameter { id: ValueId(0), name: "n".to_string(), mutable: false, ty: Type::u64() },
                 Parameter { id: ValueId(1), name: "d".to_string(), mutable: false, ty: Type::u64() },
@@ -2478,6 +2481,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+        is_no_mangle: false,
             parameters: vec![Parameter {
                 id: ValueId(0),
                 name: "x".to_string(),
@@ -2498,6 +2502,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+        is_no_mangle: false,
             parameters: vec![Parameter {
                 id: ValueId(0),
                 name: "v".to_string(),
@@ -2577,6 +2582,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+        is_no_mangle: false,
             parameters: vec![Parameter {
                 id: ValueId(0),
                 name: "b".to_string(),

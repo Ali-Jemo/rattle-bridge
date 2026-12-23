@@ -2188,7 +2188,36 @@ pub fn analyze_module(module: &Module) -> VerificationCertificate {
         total_paths_explored
     );
     for f in &functions {
-        payload.push_str(&format!("|fn:{}[{}]", f.name, f.synthesized_ensures.join(",")));
+        payload.push_str(&format!(
+            "|fn:{}|paths:{}|tactic:{}",
+            f.name, f.paths_explored, f.recommended_tactic
+        ));
+        for ens in &f.synthesized_ensures {
+            payload.push_str(&format!("|ens:{ens}"));
+        }
+        for ob in &f.obligations {
+            match &ob.status {
+                ProofStatus::Discharged => {
+                    payload.push_str(&format!("|ob:{}:{}:discharged", ob.kind, ob.expr_desc))
+                }
+                ProofStatus::Unproven { reason } => payload.push_str(&format!(
+                    "|ob:{}:{}:unproven:{}",
+                    ob.kind, ob.expr_desc, reason
+                )),
+            }
+        }
+        for cex in &f.counterexamples {
+            payload.push_str(&format!("|cex:{}:{}", cex.obligation, cex.trigger));
+            for (name, value) in &cex.assignments {
+                payload.push_str(&format!(";{name}={value}"));
+            }
+        }
+        for inv in &f.loop_invariants {
+            payload.push_str(&format!(
+                "|inv:{}:{}:{}",
+                inv.induction_var, inv.invariant_clause, inv.measure_expr
+            ));
+        }
     }
     let certificate_sha256 = sha256_hex(payload.as_bytes());
 
@@ -2365,6 +2394,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+            is_no_mangle: false,
             parameters: vec![
                 Parameter { id: ValueId(0), name: "a".to_string(), mutable: false, ty: Type::u64() },
                 Parameter { id: ValueId(1), name: "b".to_string(), mutable: false, ty: Type::u64() },
@@ -2408,6 +2438,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+            is_no_mangle: false,
             parameters: vec![Parameter {
                 id: ValueId(0),
                 name: "code".to_string(),
@@ -2470,6 +2501,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+            is_no_mangle: false,
             parameters: vec![
                 Parameter { id: ValueId(0), name: "x".to_string(), mutable: false, ty: Type::u64() },
                 Parameter { id: ValueId(1), name: "s".to_string(), mutable: false, ty: Type::u64() },
@@ -2508,6 +2540,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+            is_no_mangle: false,
             parameters: vec![Parameter { id: ValueId(0), name: "addr".to_string(), mutable: false, ty: Type::u64() }],
             return_type: Type::u64(),
             contracts: FunctionContracts::default(),
@@ -2528,6 +2561,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+            is_no_mangle: false,
             parameters: vec![Parameter { id: ValueId(0), name: "raw".to_string(), mutable: false, ty: Type::u64() }],
             return_type: Type::u64(),
             contracts: FunctionContracts::default(),
@@ -2566,6 +2600,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+            is_no_mangle: false,
             parameters: vec![],
             return_type: Type::u64(),
             contracts: FunctionContracts::default(),
@@ -2609,6 +2644,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+            is_no_mangle: false,
             parameters: vec![
                 Parameter { id: ValueId(0), name: "x".to_string(), mutable: false, ty: Type::u64() },
                 Parameter { id: ValueId(1), name: "d".to_string(), mutable: false, ty: Type::u64() },
@@ -2668,6 +2704,7 @@ mod tests {
                 is_unsafe: false,
                 is_const: false,
                 is_extern_c: false,
+            is_no_mangle: false,
                 parameters: vec![],
                 return_type: Type::u64(),
                 contracts: FunctionContracts::default(),
@@ -2709,6 +2746,7 @@ mod tests {
             is_unsafe: false,
             is_const: false,
             is_extern_c: false,
+            is_no_mangle: false,
             parameters: vec![Parameter { id: ValueId(0), name: "x".to_string(), mutable: false, ty: Type::u64() }],
             return_type: Type::u64(),
             contracts: FunctionContracts::default(),

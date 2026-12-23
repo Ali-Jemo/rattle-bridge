@@ -514,15 +514,25 @@ pub extern "C" fn ziqa_cap_check(held: u64, required: u64) -> bool {
       const path = require("path");
       const root = path.resolve(__dirname, "..");
       const readIfExists = (p) => (fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null);
+      const ziqaTypesPath =
+        process.env.RATTLE_ZIQA_TYPES || "/gcs/workspace/connectors/github/types.rs";
+      const ziqaCapModPath =
+        process.env.RATTLE_ZIQA_CAP_MOD || "/gcs/workspace/connectors/github/mod.rs";
       const fsExamples = {
         bitmap: fs.readFileSync(path.join(root, "examples/kernel-subsystem/src/bitmap.rs"), "utf8"),
         gdt: fs.readFileSync(path.join(root, "examples/kernel-subsystem/src/gdt.rs"), "utf8"),
         verifiedMath: fs.readFileSync(path.join(root, "examples/verified-math/src/lib.rt"), "utf8"),
         capKernel: fs.readFileSync(path.join(root, "examples/capability-kernel/src/lib.rs"), "utf8"),
         ziqaPatterns: fs.readFileSync(path.join(root, "examples/ziqa-kernel-patterns/src/lib.rs"), "utf8"),
-        ziqaFsTypes: readIfExists("/gcs/workspace/connectors/github/types.rs"),
-        ziqaCapMod: readIfExists("/gcs/workspace/connectors/github/mod.rs"),
+        ziqaFsTypes: readIfExists(ziqaTypesPath),
+        ziqaCapMod: readIfExists(ziqaCapModPath),
       };
+      if (!fsExamples.ziqaCapMod) {
+        console.log(
+          `[SKIP] External ZiqaKernel fixture not found: ${ziqaCapModPath}. ` +
+            "Set RATTLE_ZIQA_CAP_MOD to enable the capability/mod.rs assertions in test 24."
+        );
+      }
       const summary = runAllTests(fsExamples);
       for (const r of summary.results) {
         console.log(`${r.ok ? "[PASS]" : "[FAIL]"} ${r.name} (${r.ms}ms)${r.error ? " -> " + r.error : ""}`);
