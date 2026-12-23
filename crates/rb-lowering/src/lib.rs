@@ -512,8 +512,712 @@ impl CompilerPass for TypeNormalizationPass {
 }
 
 // ============================================================================
-// 2. Packed Struct Lowering Pass (LE readers + writers)
+// 2. Packed Struct Lowering Pass (LE readers + writers + use-site rewriting)
 // ============================================================================
+
+#[derive(Debug, Clone)]
+struct PackedFieldLayout {
+    name: String,
+    ty: Type,
+    offset: usize,
+    width: usize,
+    has_accessor: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PackedStructLayout {
+    fields: Vec<PackedFieldLayout>,
+    total_bytes: usize,
+}
+
+fn packed_field_has_le_accessors(ty: &Type, width: usize) -> bool {
+    matches!(
+        ty,
+        Type::Integer { signed: false, bits: 8 | 16 | 32 | 64 }
+    ) && ty.fixed_byte_size() == Some(width)
+}
+
+#[derive(Debug, Clone)]
+struct PackedBinding {
+    ty: Type,
+    mutable: bool,
+}
+
+struct PackedUseRewriter {
+    layouts: HashMap<String, PackedStructLayout>,
+    all_struct_fields: HashMap<String, HashMap<String, Type>>,
+    struct_names_by_id: HashMap<rb_ir::TypeId, String>,
+    function_returns: HashMap<String, Type>,
+    packed_field_names: HashSet<String>,
+    scopes: Vec<HashMap<String, PackedBinding>>,
+    context: String,
+    current_self_type: Option<String>,
+    next_temp: usize,
+    const_context: bool,
+}
+
+impl PackedUseRewriter {
+    fn new(
+        layouts: HashMap<String, PackedStructLayout>,
+        all_struct_fields: HashMap<String, HashMap<String, Type>>,
+        struct_names_by_id: HashMap<rb_ir::TypeId, String>,
+        function_returns: HashMap<String, Type>,
+    ) -> Self {
+        let packed_field_names = layouts
+            .values()
+            .flat_map(|layout| layout.fields.iter().map(|field| field.name.clone()))
+            .collect();
+        Self {
+            layouts,
+            all_struct_fields,
+            struct_names_by_id,
+            function_returns,
+            packed_field_names,
+            scopes: Vec::new(),
+            context: String::new(),
+            current_self_type: None,
+            next_temp: 0,
+            const_context: false,
+        }
+    }
+
+    fn error(&self, message: impl Into<String>) -> BridgeError {
+        BridgeError::new(format!("{} in {}", message.into(), self.context))
+    }
+
+    fn canonical_struct_name(&self, name: &str) -> Option<String> {
+        let resolved_self;
+        let name = if name == "Self" || name.ends_with("::Self") {
+            resolved_self = self.current_self_type.as_deref()?;
+            resolved_self
+        } else {
+            name
+        };
+        let short = name.rsplit("::").next().unwrap_or(name);
+        let short_without_generics = short.split('<').next().unwrap_or(short);
+        let name_without_generics = name.split('<').next().unwrap_or(name);
+        for candidate in [
+            name,
+            name_without_generics,
+            short,
+            short_without_generics,
+        ] {
+            if self.layouts.contains_key(candidate)
+                || self.all_struct_fields.contains_key(candidate)
+            {
+                return Some(candidate.to_string());
+            }
+        }
+        None
+    }
+
+    fn struct_name_for_type(&self, ty: &Type) -> Option<String> {
+        match ty {
+            Type::Named(name) => self.canonical_struct_name(name),
+            Type::Struct(id) => self.struct_names_by_id.get(id).cloned(),
+            Type::Reference { target, .. } | Type::Pointer { target, .. } => {
+                self.struct_name_for_type(target)
+            }
+            _ => None,
+        }
+    }
+
+    fn lookup_binding(&self, name: &str) -> Option<&PackedBinding> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+    }
+
+    fn infer_expr_type(&self, expr: &Expr) -> Option<Type> {
+        match expr {
+            Expr::Var(name) => self.lookup_binding(name).map(|binding| binding.ty.clone()),
+            Expr::StructInit { name, .. } => Some(Type::Named(
+                self.canonical_struct_name(name).unwrap_or_else(|| name.clone()),
+            )),
+            Expr::Cast { ty, .. } => Some(ty.clone()),
+            Expr::Unary { op, operand } => {
+                let inner = self.infer_expr_type(operand)?;
+                match op {
+                    rb_ir::UnaryOperator::Ref => Some(Type::Reference {
+                        target: Box::new(inner),
+                        mutability: Mutability::Immutable,
+                    }),
+                    rb_ir::UnaryOperator::RefMut => Some(Type::Reference {
+                        target: Box::new(inner),
+                        mutability: Mutability::Mutable,
+                    }),
+                    rb_ir::UnaryOperator::Deref => match inner {
+                        Type::Reference { target, .. } | Type::Pointer { target, .. } => {
+                            Some(*target)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            Expr::Field { base, field } => {
+                let base_ty = self.infer_expr_type(base)?;
+                let struct_name = self.struct_name_for_type(&base_ty)?;
+                self.all_struct_fields
+                    .get(&struct_name)
+                    .and_then(|fields| fields.get(field))
+                    .cloned()
+            }
+            Expr::Index { base, .. } => match self.infer_expr_type(base)? {
+                Type::Array { element, .. } | Type::Slice { element } => Some(*element),
+                _ => None,
+            },
+            Expr::Call { callee, .. } => {
+                if let Some(ty) = self.function_returns.get(callee) {
+                    return Some(ty.clone());
+                }
+                let short = callee.rsplit("::").next().unwrap_or(callee);
+                self.function_returns.get(short).cloned()
+            }
+            _ => None,
+        }
+    }
+
+    fn expr_place_label(expr: &Expr) -> String {
+        match expr {
+            Expr::Var(name) => format!("`{name}`"),
+            Expr::Field { base, field } => {
+                format!("`{}.{}`", Self::expr_place_label(base), field)
+            }
+            _ => "a complex receiver".to_string(),
+        }
+    }
+
+    fn packed_field(
+        &self,
+        base: &Expr,
+        field: &str,
+    ) -> BridgeResult<Option<(String, String)>> {
+        let base_ty = match self.infer_expr_type(base) {
+            Some(ty) => ty,
+            None => {
+                if self.packed_field_names.contains(field) {
+                    return Err(self.error(format!(
+                        "cannot resolve the base type for packed field `.{}` on {}; use a typed parameter, an explicitly typed local, or `--no-lower-packed`",
+                        field,
+                        Self::expr_place_label(base)
+                    )));
+                }
+                return Ok(None);
+            }
+        };
+
+        let struct_name = match self.struct_name_for_type(&base_ty) {
+            Some(name) => name,
+            None => {
+                if self.packed_field_names.contains(field) {
+                    return Err(self.error(format!(
+                        "cannot resolve packed field `.{}` on {} of type `{}`; use a struct-typed receiver or `--no-lower-packed`",
+                        field,
+                        Self::expr_place_label(base),
+                        base_ty.format_rust_like()
+                    )));
+                }
+                return Ok(None);
+            }
+        };
+
+        let Some(layout) = self.layouts.get(&struct_name) else {
+            if !self.all_struct_fields.contains_key(&struct_name)
+                && self.packed_field_names.contains(field)
+            {
+                return Err(self.error(format!(
+                    "cannot resolve packed field `.{}` on {}: struct `{}` has no known field layout; use `--no-lower-packed` if this external type accesses a packed field",
+                    field,
+                    Self::expr_place_label(base),
+                    struct_name
+                )));
+            }
+            return Ok(None);
+        };
+
+        let Some(packed_field) = layout.fields.iter().find(|candidate| candidate.name == field)
+        else {
+            return Err(self.error(format!(
+                "field `.{}` is not part of lowered packed struct `{}`; refusing to emit an access to a removed field",
+                field, struct_name
+            )));
+        };
+        if !packed_field.has_accessor {
+            return Err(self.error(format!(
+                "packed field `.{}` on `{}` has type `{}` without generated LE accessors (arrays and non-integer fields are not supported); use `--no-lower-packed` to keep the original layout",
+                field,
+                struct_name,
+                packed_field.ty.format_rust_like()
+            )));
+        }
+
+        if !matches!(base, Expr::Var(_)) {
+            return Err(self.error(format!(
+                "cannot lower packed field `.{}` on `{}`: nested or borrowed packed receivers are not supported; bind the value to a typed local or use `--no-lower-packed`",
+                field, struct_name
+            )));
+        }
+
+        Ok(Some((packed_field.name.clone(), struct_name)))
+    }
+
+    fn ensure_writable(&self, base: &Expr, field: &str) -> BridgeResult<()> {
+        let Expr::Var(name) = base else {
+            return Err(self.error(format!(
+                "cannot lower write to packed field `.{}`: receiver must be a mutable variable",
+                field
+            )));
+        };
+        let Some(binding) = self.lookup_binding(name) else {
+            return Err(self.error(format!(
+                "cannot lower write to packed field `.{}`: binding `{}` has no known type",
+                field, name
+            )));
+        };
+        match &binding.ty {
+            Type::Reference {
+                mutability: Mutability::Mutable,
+                ..
+            } => Ok(()),
+            Type::Reference { .. } => Err(self.error(format!(
+                "cannot write packed field `.{}` through immutable receiver `{}`",
+                field, name
+            ))),
+            Type::Pointer { .. } => Err(self.error(format!(
+                "cannot lower write to packed field `.{}` through raw pointer receiver `{}`; use `--no-lower-packed`",
+                field, name
+            ))),
+            _ if binding.mutable => Ok(()),
+            _ => Err(self.error(format!(
+                "cannot write packed field `.{}` through immutable binding `{}`; make it `mut` or use `--no-lower-packed`",
+                field, name
+            ))),
+        }
+    }
+
+    fn rewrite_scoped_stmts(&mut self, stmts: &mut [Stmt]) -> BridgeResult<()> {
+        self.scopes.push(HashMap::new());
+        let result = self.rewrite_stmts(stmts);
+        self.scopes.pop();
+        result
+    }
+
+    fn rewrite_pattern(&self, pattern: &Pattern) -> BridgeResult<()> {
+        match pattern {
+            Pattern::StructVariant { path, fields, .. } => {
+                if let Some(name) = path.last() {
+                    if self.layouts.contains_key(name) {
+                        return Err(self.error(format!(
+                            "packed struct pattern `{}` cannot be lowered after fields are replaced by `raw`; use `--no-lower-packed`",
+                            name
+                        )));
+                    }
+                }
+                for (_, field) in fields {
+                    self.rewrite_pattern(field)?;
+                }
+                Ok(())
+            }
+            Pattern::TupleVariant { fields, .. } | Pattern::Tuple(fields) => {
+                for field in fields {
+                    self.rewrite_pattern(field)?;
+                }
+                Ok(())
+            }
+            Pattern::Or(patterns) => {
+                for pattern in patterns {
+                    self.rewrite_pattern(pattern)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn rewrite_struct_init(
+        &mut self,
+        expr_name: &str,
+        fields: &mut Vec<(String, Expr)>,
+    ) -> BridgeResult<Option<Expr>> {
+        let Some(name) = self.canonical_struct_name(expr_name) else {
+            return Ok(None);
+        };
+        let Some(layout) = self.layouts.get(&name).cloned() else {
+            return Ok(None);
+        };
+        if self.const_context {
+            return Err(self.error(format!(
+                "packed struct literal `{}` cannot be lowered in a const/static initializer because constructor writes are not const-evaluable; use `--no-lower-packed`",
+                name
+            )));
+        }
+
+        let mut seen = HashSet::new();
+        for (field, _) in fields.iter() {
+            if !seen.insert(field.clone()) {
+                return Err(self.error(format!(
+                    "packed struct literal `{}` initializes field `{}` more than once",
+                    name, field
+                )));
+            }
+            if !layout.fields.iter().any(|candidate| candidate.name == *field) {
+                return Err(self.error(format!(
+                    "packed struct literal `{}` initializes unknown field `{}`",
+                    name, field
+                )));
+            }
+        }
+        for field in &layout.fields {
+            if !seen.contains(&field.name) {
+                return Err(self.error(format!(
+                    "packed struct literal `{}` is missing field `{}`; all fields are required for byte packing",
+                    name, field.name
+                )));
+            }
+            if !field.has_accessor {
+                return Err(self.error(format!(
+                    "packed struct literal `{}` initializes field `{}` of type `{}` without a generated LE writer; use `--no-lower-packed` or construct the raw bytes explicitly",
+                    name,
+                    field.name,
+                    field.ty.format_rust_like()
+                )));
+            }
+        }
+
+        let mut rewritten_fields = std::mem::take(fields);
+        for (_, value) in &mut rewritten_fields {
+            self.rewrite_expr(value)?;
+        }
+
+        let temp = format!("__rb_packed_init_{}", self.next_temp);
+        self.next_temp += 1;
+        let mut stmts = vec![Stmt::Let {
+            name: temp.clone(),
+            mutable: true,
+            ty: Some(Type::Named(name.clone())),
+            value: Expr::StructInit {
+                name: name.clone(),
+                fields: vec![(
+                    "raw".to_string(),
+                    Expr::ArrayRepeat {
+                        value: Box::new(Expr::Literal(Literal::Unsigned(0))),
+                        count: layout.total_bytes,
+                    },
+                )],
+            },
+        }];
+        for (field, value) in rewritten_fields {
+            stmts.push(Stmt::Expr(Expr::MethodCall {
+                receiver: Box::new(Expr::Var(temp.clone())),
+                method: format!("write_{field}"),
+                args: vec![value],
+            }));
+        }
+        stmts.push(Stmt::TailExpr(Expr::Var(temp)));
+
+        Ok(Some(Expr::Block(stmts)))
+    }
+
+    fn rewrite_expr(&mut self, expr: &mut Expr) -> BridgeResult<()> {
+        match expr {
+            Expr::Binary { left, right, .. } => {
+                self.rewrite_expr(left)?;
+                self.rewrite_expr(right)?;
+            }
+            Expr::Unary { operand, .. } | Expr::Try(operand) => {
+                self.rewrite_expr(operand)?;
+            }
+            Expr::Cast { expr, .. } => self.rewrite_expr(expr)?,
+            Expr::Range { start, end, .. } => {
+                if let Some(start) = start {
+                    self.rewrite_expr(start)?;
+                }
+                if let Some(end) = end {
+                    self.rewrite_expr(end)?;
+                }
+            }
+            Expr::Closure { params, body } => {
+                self.scopes.push(HashMap::new());
+                for (name, ty) in params {
+                    if let Some(ty) = ty {
+                        self.scopes.last_mut().unwrap().insert(
+                            name.clone(),
+                            PackedBinding {
+                                ty: ty.clone(),
+                                mutable: false,
+                            },
+                        );
+                    }
+                }
+                let result = self.rewrite_expr(body);
+                self.scopes.pop();
+                result?;
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    self.rewrite_expr(arg)?;
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                self.rewrite_expr(receiver)?;
+                for arg in args {
+                    self.rewrite_expr(arg)?;
+                }
+            }
+            Expr::Field { base, field } => {
+                self.rewrite_expr(base)?;
+                if let Some((accessor_field, _)) = self.packed_field(base, field)? {
+                    let receiver = std::mem::replace(
+                        base,
+                        Box::new(Expr::Literal(Literal::Unit)),
+                    );
+                    *expr = Expr::MethodCall {
+                        receiver,
+                        method: format!("read_{accessor_field}"),
+                        args: Vec::new(),
+                    };
+                }
+            }
+            Expr::Index { base, index } => {
+                self.rewrite_expr(base)?;
+                self.rewrite_expr(index)?;
+            }
+            Expr::StructInit { name, fields } => {
+                let replacement = self.rewrite_struct_init(name, fields)?;
+                if let Some(replacement) = replacement {
+                    *expr = replacement;
+                }
+            }
+            Expr::ArrayInit(items) | Expr::Tuple(items) => {
+                for item in items {
+                    self.rewrite_expr(item)?;
+                }
+            }
+            Expr::ArrayRepeat { value, .. } => self.rewrite_expr(value)?,
+            Expr::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.rewrite_expr(condition)?;
+                self.rewrite_scoped_stmts(then_branch)?;
+                if let Some(else_branch) = else_branch {
+                    self.rewrite_scoped_stmts(else_branch)?;
+                }
+            }
+            Expr::Match { scrutinee, arms } => {
+                self.rewrite_expr(scrutinee)?;
+                for arm in arms {
+                    self.rewrite_pattern(&arm.pattern)?;
+                    if let Some(guard) = &mut arm.guard {
+                        self.rewrite_expr(guard)?;
+                    }
+                    self.rewrite_scoped_stmts(&mut arm.body)?;
+                }
+            }
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
+                self.rewrite_scoped_stmts(stmts)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn rewrite_stmts(&mut self, stmts: &mut [Stmt]) -> BridgeResult<()> {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let {
+                    name,
+                    mutable,
+                    ty,
+                    value,
+                } => {
+                    let inferred = self.infer_expr_type(value);
+                    self.rewrite_expr(value)?;
+                    if let Some(binding_ty) = ty.clone().or(inferred) {
+                        self.scopes.last_mut().unwrap().insert(
+                            name.clone(),
+                            PackedBinding {
+                                ty: binding_ty,
+                                mutable: *mutable,
+                            },
+                        );
+                    }
+                }
+                Stmt::Assign { target, value } => {
+                    let mut packed_write = None;
+                    if let Expr::Field { base, field } = target {
+                        if let Some((accessor_field, _)) = self.packed_field(base, field)? {
+                            self.ensure_writable(base, field)?;
+                            packed_write = Some((accessor_field, (**base).clone()));
+                        }
+                    }
+                    if let Some((accessor_field, mut receiver)) = packed_write {
+                        self.rewrite_expr(value)?;
+                        self.rewrite_expr(&mut receiver)?;
+                        *stmt = Stmt::Expr(Expr::MethodCall {
+                            receiver: Box::new(receiver),
+                            method: format!("write_{accessor_field}"),
+                            args: vec![std::mem::replace(
+                                value,
+                                Expr::Literal(Literal::Unit),
+                            )],
+                        });
+                    } else {
+                        self.rewrite_expr(target)?;
+                        self.rewrite_expr(value)?;
+                    }
+                }
+                Stmt::CompoundAssign {
+                    target,
+                    op,
+                    value,
+                    ..
+                } => {
+                    if let Expr::Field { base, field } = target {
+                        if self.packed_field(base, field)?.is_some() {
+                            return Err(self.error(format!(
+                                "compound assignment (`{:?}`) to packed field `.{}` is not supported by the generated `write_{}` accessor; rewrite it as an explicit read plus write or use `--no-lower-packed`",
+                                op, field, field
+                            )));
+                        }
+                    }
+                    self.rewrite_expr(target)?;
+                    self.rewrite_expr(value)?;
+                }
+                Stmt::Return(Some(expr)) | Stmt::Expr(expr) | Stmt::TailExpr(expr) => {
+                    self.rewrite_expr(expr)?;
+                }
+                Stmt::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    self.rewrite_expr(condition)?;
+                    self.rewrite_scoped_stmts(then_branch)?;
+                    if let Some(else_branch) = else_branch {
+                        self.rewrite_scoped_stmts(else_branch)?;
+                    }
+                }
+                Stmt::IfLet {
+                    pattern,
+                    expr,
+                    then_branch,
+                    else_branch,
+                } => {
+                    self.rewrite_pattern(pattern)?;
+                    self.rewrite_expr(expr)?;
+                    self.rewrite_scoped_stmts(then_branch)?;
+                    if let Some(else_branch) = else_branch {
+                        self.rewrite_scoped_stmts(else_branch)?;
+                    }
+                }
+                Stmt::Match { scrutinee, arms } => {
+                    self.rewrite_expr(scrutinee)?;
+                    for arm in arms {
+                        self.rewrite_pattern(&arm.pattern)?;
+                        if let Some(guard) = &mut arm.guard {
+                            self.rewrite_expr(guard)?;
+                        }
+                        self.rewrite_scoped_stmts(&mut arm.body)?;
+                    }
+                }
+                Stmt::While { condition, body } => {
+                    self.rewrite_expr(condition)?;
+                    self.rewrite_scoped_stmts(body)?;
+                }
+                Stmt::WhileLet {
+                    pattern,
+                    expr,
+                    body,
+                } => {
+                    self.rewrite_pattern(pattern)?;
+                    self.rewrite_expr(expr)?;
+                    self.rewrite_scoped_stmts(body)?;
+                }
+                Stmt::For { var, iter, body } => {
+                    let element_ty = match self.infer_expr_type(iter) {
+                        Some(Type::Array { element, .. }) | Some(Type::Slice { element }) => {
+                            Some(*element)
+                        }
+                        _ => None,
+                    };
+                    self.rewrite_expr(iter)?;
+                    self.scopes.push(HashMap::new());
+                    if let Some(ty) = element_ty {
+                        self.scopes.last_mut().unwrap().insert(
+                            var.clone(),
+                            PackedBinding {
+                                ty,
+                                mutable: false,
+                            },
+                        );
+                    }
+                    let result = self.rewrite_stmts(body);
+                    self.scopes.pop();
+                    result?;
+                }
+                Stmt::Loop { body } => self.rewrite_scoped_stmts(body)?,
+                Stmt::Break
+                | Stmt::Continue
+                | Stmt::Return(None)
+                | Stmt::Prove(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn rewrite_function(
+        &mut self,
+        func: &mut Function,
+        self_type: Option<(&str, ReceiverKind)>,
+        context: String,
+    ) -> BridgeResult<()> {
+        self.context = context;
+        self.const_context = false;
+        self.current_self_type = self_type.map(|(target, _)| target.to_string());
+        self.scopes.clear();
+        self.scopes.push(HashMap::new());
+
+        if let Some((target, receiver)) = self_type {
+            let mutable = matches!(receiver, ReceiverKind::MutValue | ReceiverKind::RefMut);
+            self.scopes.last_mut().unwrap().insert(
+                "self".to_string(),
+                PackedBinding {
+                    ty: Type::Named(target.to_string()),
+                    mutable,
+                },
+            );
+        }
+        for parameter in &func.parameters {
+            self.scopes.last_mut().unwrap().insert(
+                parameter.name.clone(),
+                PackedBinding {
+                    ty: parameter.ty.clone(),
+                    mutable: parameter.mutable,
+                },
+            );
+        }
+
+        self.rewrite_scoped_stmts(&mut func.body)?;
+        self.scopes.clear();
+        func.low_ir = Some(lower_to_low_ir(func));
+        Ok(())
+    }
+
+    fn rewrite_const_expr(&mut self, expr: &mut Expr, context: String) -> BridgeResult<()> {
+        self.context = context;
+        self.const_context = true;
+        self.current_self_type = None;
+        self.scopes.clear();
+        self.scopes.push(HashMap::new());
+        let result = self.rewrite_expr(expr);
+        self.const_context = false;
+        result
+    }
+}
 
 pub struct PackedStructLoweringPass;
 
@@ -527,6 +1231,37 @@ impl CompilerPass for PackedStructLoweringPass {
         let mut generated_impls = Vec::new();
         let mut next_fn_id = 10_000u32;
 
+        let struct_names_by_id: HashMap<rb_ir::TypeId, String> = module
+            .structs
+            .iter()
+            .map(|s| (s.id, s.name.clone()))
+            .collect();
+        let mut all_struct_fields: HashMap<String, HashMap<String, Type>> = module
+            .structs
+            .iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    s.fields
+                        .iter()
+                        .map(|field| (field.name.clone(), field.ty.clone()))
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut function_returns = HashMap::new();
+        for function in &module.functions {
+            function_returns.insert(function.name.clone(), function.return_type.clone());
+        }
+        for implementation in &module.impls {
+            for method in &implementation.methods {
+                function_returns
+                    .entry(method.name.clone())
+                    .or_insert_with(|| method.return_type.clone());
+            }
+        }
+
+        let mut packed_layouts = HashMap::new();
         for s in &mut module.structs {
             if s.repr != ReprKind::Packed {
                 continue;
@@ -536,7 +1271,14 @@ impl CompilerPass for PackedStructLoweringPass {
             let mut all_known = true;
             for f in &s.fields {
                 if let Some(sz) = f.ty.fixed_byte_size() {
-                    field_layouts.push((f.name.clone(), f.ty.clone(), offset, sz));
+                    let has_accessor = packed_field_has_le_accessors(&f.ty, sz);
+                    field_layouts.push(PackedFieldLayout {
+                        name: f.name.clone(),
+                        ty: f.ty.clone(),
+                        offset,
+                        width: sz,
+                        has_accessor,
+                    });
                     offset += sz;
                 } else {
                     all_known = false;
@@ -544,8 +1286,13 @@ impl CompilerPass for PackedStructLoweringPass {
                 }
             }
 
-            if all_known && offset > 0 {
+            let raw_name_collision = s.fields.iter().any(|field| field.name == "raw");
+            if all_known && offset > 0 && !raw_name_collision {
                 let total_bytes = offset;
+                let layout = PackedStructLayout {
+                    fields: field_layouts,
+                    total_bytes,
+                };
                 s.repr = ReprKind::C;
                 s.fields = vec![FieldDef {
                     visibility: Visibility::Public,
@@ -557,14 +1304,26 @@ impl CompilerPass for PackedStructLoweringPass {
                 }];
 
                 let mut methods = Vec::new();
-                for (fname, fty, off, sz) in field_layouts {
-                    if let Some(rm) = build_le_reader_method(next_fn_id, &fname, &fty, off, sz) {
+                for field in &layout.fields {
+                    if let Some(reader) = build_le_reader_method(
+                        next_fn_id,
+                        &field.name,
+                        &field.ty,
+                        field.offset,
+                        field.width,
+                    ) {
                         next_fn_id += 1;
-                        methods.push(rm);
+                        methods.push(reader);
                     }
-                    if let Some(wm) = build_le_writer_method(next_fn_id, &fname, &fty, off, sz) {
+                    if let Some(writer) = build_le_writer_method(
+                        next_fn_id,
+                        &field.name,
+                        &field.ty,
+                        field.offset,
+                        field.width,
+                    ) {
                         next_fn_id += 1;
-                        methods.push(wm);
+                        methods.push(writer);
                     }
                 }
                 if !methods.is_empty() {
@@ -576,6 +1335,15 @@ impl CompilerPass for PackedStructLoweringPass {
                         methods,
                     });
                 }
+                all_struct_fields.insert(
+                    s.name.clone(),
+                    layout
+                        .fields
+                        .iter()
+                        .map(|field| (field.name.clone(), field.ty.clone()))
+                        .collect(),
+                );
+                packed_layouts.insert(s.name.clone(), layout);
                 diags.push(Diagnostic {
                     level: DiagnosticLevel::Info,
                     feature: "repr_packed".to_string(),
@@ -592,12 +1360,50 @@ impl CompilerPass for PackedStructLoweringPass {
                     feature: "repr_packed".to_string(),
                     strategy: TranslationStrategy::SemanticLowering,
                     message: format!(
-                        "#[repr(packed)] struct `{}` has non-primitive fields; downgraded to #[repr(C)]",
+                        "#[repr(packed)] struct `{}` is preserved as #[repr(C)] because it has fields without fixed byte size or already defines a `raw` field",
                         s.name
                     ),
                 });
             }
         }
+
+        let mut rewriter = PackedUseRewriter::new(
+            packed_layouts,
+            all_struct_fields,
+            struct_names_by_id,
+            function_returns,
+        );
+
+        for constant in &mut module.consts {
+            rewriter.rewrite_const_expr(
+                &mut constant.value,
+                format!("const `{}`", constant.name),
+            )?;
+        }
+        for static_value in &mut module.statics {
+            rewriter.rewrite_const_expr(
+                &mut static_value.value,
+                format!("static `{}`", static_value.name),
+            )?;
+        }
+        for function in &mut module.functions {
+            rewriter.rewrite_function(
+                function,
+                None,
+                format!("function `{}`", function.name),
+            )?;
+        }
+        for implementation in &mut module.impls {
+            let target_type = implementation.target_type.clone();
+            for method in &mut implementation.methods {
+                rewriter.rewrite_function(
+                    method,
+                    Some((&target_type, method.receiver)),
+                    format!("impl method `{}::{}`", target_type, method.name),
+                )?;
+            }
+        }
+
         module.impls.extend(generated_impls);
         Ok(diags)
     }
@@ -2607,5 +3413,397 @@ mod tests {
             module.structs[0].fields[0].ty,
             Type::Array { element: Box::new(Type::u8()), length: 6 }
         );
+    }
+
+    fn packed_header_struct() -> StructDef {
+        StructDef {
+            id: TypeId(0),
+            visibility: Visibility::Public,
+            name: "IdtHeader".to_string(),
+            generics: vec![],
+            repr: ReprKind::Packed,
+            derives: vec!["Copy".to_string(), "Clone".to_string()],
+            is_tuple: false,
+            fields: vec![
+                FieldDef {
+                    visibility: Visibility::Public,
+                    name: "limit".to_string(),
+                    ty: Type::u16(),
+                },
+                FieldDef {
+                    visibility: Visibility::Public,
+                    name: "base".to_string(),
+                    ty: Type::u64(),
+                },
+            ],
+            ghost_fields: vec![],
+        }
+    }
+
+    fn test_function(
+        name: &str,
+        receiver: ReceiverKind,
+        parameters: Vec<Parameter>,
+        return_type: Type,
+        body: Vec<Stmt>,
+    ) -> Function {
+        Function {
+            id: FunctionId(0),
+            visibility: Visibility::Public,
+            name: name.to_string(),
+            generics: vec![],
+            receiver,
+            is_unsafe: false,
+            is_const: false,
+            is_extern_c: false,
+            is_no_mangle: false,
+            parameters,
+            return_type,
+            contracts: FunctionContracts::default(),
+            body,
+            low_ir: None,
+        }
+    }
+
+    fn header_parameter(name: &str, mutable: bool, ty: Type) -> Parameter {
+        Parameter {
+            id: ValueId(0),
+            name: name.to_string(),
+            mutable,
+            ty,
+        }
+    }
+
+    fn render_packed_test_expr(expr: &Expr) -> String {
+        match expr {
+            Expr::Literal(Literal::Unsigned(value)) => value.to_string(),
+            Expr::Literal(Literal::Int(value)) => value.to_string(),
+            Expr::Literal(Literal::Bool(value)) => value.to_string(),
+            Expr::Literal(Literal::Unit) => "()".to_string(),
+            Expr::Literal(Literal::Char(value)) => format!("'{value}'"),
+            Expr::Literal(Literal::Str(value)) => format!("{value:?}"),
+            Expr::Var(name) => name.clone(),
+            Expr::Field { base, field } => {
+                format!("{}.{}", render_packed_test_expr(base), field)
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let args: Vec<String> = args.iter().map(render_packed_test_expr).collect();
+                format!(
+                    "{}.{}({})",
+                    render_packed_test_expr(receiver),
+                    method,
+                    args.join(", ")
+                )
+            }
+            Expr::Call { callee, args, .. } => {
+                let args: Vec<String> = args.iter().map(render_packed_test_expr).collect();
+                format!("{callee}({})", args.join(", "))
+            }
+            Expr::Binary { op, left, right, .. } => format!(
+                "({} {} {})",
+                render_packed_test_expr(left),
+                op.symbol(),
+                render_packed_test_expr(right)
+            ),
+            Expr::StructInit { name, fields } => {
+                let fields: Vec<String> = fields
+                    .iter()
+                    .map(|(field, value)| {
+                        format!("{field}: {}", render_packed_test_expr(value))
+                    })
+                    .collect();
+                format!("{name} {{ {} }}", fields.join(", "))
+            }
+            Expr::ArrayRepeat { value, count } => {
+                format!("[{}; {count}]", render_packed_test_expr(value))
+            }
+            Expr::Block(stmts) => {
+                let body: String = stmts.iter().map(render_packed_test_stmt).collect();
+                format!("{{ {body}}}")
+            }
+            _ => "<expr>".to_string(),
+        }
+    }
+
+    fn render_packed_test_stmt(stmt: &Stmt) -> String {
+        match stmt {
+            Stmt::Let {
+                name,
+                mutable,
+                ty,
+                value,
+            } => format!(
+                "let {}{}{} = {}; ",
+                if *mutable { "mut " } else { "" },
+                name,
+                ty.as_ref()
+                    .map(|ty| format!(": {}", ty.format_rust_like()))
+                    .unwrap_or_default(),
+                render_packed_test_expr(value)
+            ),
+            Stmt::Expr(expr) => format!("{}; ", render_packed_test_expr(expr)),
+            Stmt::TailExpr(expr) => render_packed_test_expr(expr),
+            Stmt::Return(Some(expr)) => format!("return {}; ", render_packed_test_expr(expr)),
+            _ => "<stmt>; ".to_string(),
+        }
+    }
+
+    #[test]
+    fn rewrites_packed_field_reads_and_validates_low_ir() {
+        let mut module = Module {
+            name: "packed_read".to_string(),
+            ..Default::default()
+        };
+        module.structs.push(packed_header_struct());
+        module.functions.push(test_function(
+            "read_limit",
+            ReceiverKind::None,
+            vec![header_parameter(
+                "header",
+                false,
+                Type::Named("IdtHeader".to_string()),
+            )],
+            Type::u16(),
+            vec![Stmt::TailExpr(Expr::Field {
+                base: Box::new(Expr::Var("header".to_string())),
+                field: "limit".to_string(),
+            })],
+        ));
+
+        PackedStructLoweringPass.run(&mut module).unwrap();
+
+        let rendered = render_packed_test_stmt(&module.functions[0].body[0]);
+        assert_eq!(rendered, "header.read_limit()");
+        assert!(!rendered.contains(".limit"));
+        assert!(rb_ir::validate_module(&module).is_ok());
+    }
+
+    #[test]
+    fn rewrites_packed_field_writes_and_validates_low_ir() {
+        let mut module = Module {
+            name: "packed_write".to_string(),
+            ..Default::default()
+        };
+        module.structs.push(packed_header_struct());
+        module.functions.push(test_function(
+            "set_limit",
+            ReceiverKind::None,
+            vec![header_parameter(
+                "header",
+                true,
+                Type::Named("IdtHeader".to_string()),
+            )],
+            Type::Unit,
+            vec![Stmt::Assign {
+                target: Expr::Field {
+                    base: Box::new(Expr::Var("header".to_string())),
+                    field: "limit".to_string(),
+                },
+                value: Expr::Literal(Literal::Unsigned(7)),
+            }],
+        ));
+
+        PackedStructLoweringPass.run(&mut module).unwrap();
+
+        let rendered = render_packed_test_stmt(&module.functions[0].body[0]);
+        assert_eq!(rendered, "header.write_limit(7); ");
+        assert!(!rendered.contains(".limit"));
+        assert!(rb_ir::validate_module(&module).is_ok());
+    }
+
+    #[test]
+    fn rewrites_packed_struct_literals_through_le_writers() {
+        let mut module = Module {
+            name: "packed_init".to_string(),
+            ..Default::default()
+        };
+        module.structs.push(packed_header_struct());
+        module.functions.push(test_function(
+            "make_header",
+            ReceiverKind::None,
+            vec![],
+            Type::Named("IdtHeader".to_string()),
+            vec![Stmt::TailExpr(Expr::StructInit {
+                name: "IdtHeader".to_string(),
+                fields: vec![
+                    ("limit".to_string(), Expr::Literal(Literal::Unsigned(0x20))),
+                    (
+                        "base".to_string(),
+                        Expr::Literal(Literal::Unsigned(0x1122_3344_5566_7788)),
+                    ),
+                ],
+            })],
+        ));
+
+        PackedStructLoweringPass.run(&mut module).unwrap();
+
+        let rendered = render_packed_test_stmt(&module.functions[0].body[0]);
+        assert!(rendered.contains("raw: [0; 10]"), "{rendered}");
+        assert!(rendered.contains(".write_limit(32)"), "{rendered}");
+        assert!(
+            rendered.contains(".write_base(1234605616436508552)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(".limit"), "{rendered}");
+        assert!(!rendered.contains(".base"), "{rendered}");
+        assert!(rb_ir::validate_module(&module).is_ok());
+    }
+
+    #[test]
+    fn rewrites_self_field_reads_and_writes_in_packed_impls() {
+        let mut module = Module {
+            name: "packed_impl".to_string(),
+            ..Default::default()
+        };
+        module.structs.push(packed_header_struct());
+        module.impls.push(ImplBlock {
+            generics: vec![],
+            trait_name: None,
+            target_type: "IdtHeader".to_string(),
+            ghost_defs: vec![],
+            methods: vec![
+                test_function(
+                    "limit_plus_one",
+                    ReceiverKind::Ref,
+                    vec![],
+                    Type::u16(),
+                    vec![Stmt::TailExpr(Expr::Binary {
+                        op: BinaryOperator::Add,
+                        left: Box::new(Expr::Field {
+                            base: Box::new(Expr::Var("self".to_string())),
+                            field: "limit".to_string(),
+                        }),
+                        right: Box::new(Expr::Literal(Literal::Unsigned(1))),
+                        overflow: OverflowBehavior::Wrapping,
+                    })],
+                ),
+                test_function(
+                    "set_limit",
+                    ReceiverKind::RefMut,
+                    vec![header_parameter("limit", false, Type::u16())],
+                    Type::Unit,
+                    vec![Stmt::Assign {
+                        target: Expr::Field {
+                            base: Box::new(Expr::Var("self".to_string())),
+                            field: "limit".to_string(),
+                        },
+                        value: Expr::Var("limit".to_string()),
+                    }],
+                ),
+            ],
+        });
+
+        PackedStructLoweringPass.run(&mut module).unwrap();
+
+        let limit_plus_one = module.impls[0]
+            .methods
+            .iter()
+            .find(|method| method.name == "limit_plus_one")
+            .unwrap();
+        let set_limit = module.impls[0]
+            .methods
+            .iter()
+            .find(|method| method.name == "set_limit")
+            .unwrap();
+        let read_text = render_packed_test_stmt(&limit_plus_one.body[0]);
+        let write_text = render_packed_test_stmt(&set_limit.body[0]);
+        assert!(read_text.contains("self.read_limit()"), "{read_text}");
+        assert_eq!(write_text, "self.write_limit(limit); ");
+        assert!(!read_text.contains(".limit"));
+        assert!(!write_text.contains(".limit"));
+        assert!(rb_ir::validate_module(&module).is_ok());
+    }
+
+    #[test]
+    fn rewrites_uses_of_locally_constructed_packed_binding() {
+        let mut module = Module {
+            name: "packed_local".to_string(),
+            ..Default::default()
+        };
+        module.structs.push(packed_header_struct());
+        module.functions.push(test_function(
+            "local_header_base",
+            ReceiverKind::None,
+            vec![
+                header_parameter("limit", false, Type::u16()),
+                header_parameter("base", false, Type::u64()),
+            ],
+            Type::u64(),
+            vec![
+                Stmt::Let {
+                    name: "header".to_string(),
+                    mutable: true,
+                    ty: None,
+                    value: Expr::StructInit {
+                        name: "IdtHeader".to_string(),
+                        fields: vec![
+                            ("limit".to_string(), Expr::Var("limit".to_string())),
+                            ("base".to_string(), Expr::Var("base".to_string())),
+                        ],
+                    },
+                },
+                Stmt::Assign {
+                    target: Expr::Field {
+                        base: Box::new(Expr::Var("header".to_string())),
+                        field: "limit".to_string(),
+                    },
+                    value: Expr::Literal(Literal::Unsigned(3)),
+                },
+                Stmt::TailExpr(Expr::Field {
+                    base: Box::new(Expr::Var("header".to_string())),
+                    field: "base".to_string(),
+                }),
+            ],
+        ));
+
+        PackedStructLoweringPass.run(&mut module).unwrap();
+
+        let body: String = module.functions[0]
+            .body
+            .iter()
+            .map(render_packed_test_stmt)
+            .collect();
+        assert!(body.contains("__rb_packed_init_0"), "{body}");
+        assert!(body.contains(".write_limit(3)"), "{body}");
+        assert!(body.contains("header.read_base()"), "{body}");
+        assert!(!body.contains("header.limit"), "{body}");
+        assert!(!body.contains("header.base"), "{body}");
+        assert!(rb_ir::validate_module(&module).is_ok());
+    }
+
+    #[test]
+    fn packed_use_rewrite_fails_closed_for_ambiguous_receiver_type() {
+        let mut module = Module {
+            name: "packed_ambiguous".to_string(),
+            ..Default::default()
+        };
+        module.structs.push(packed_header_struct());
+        module.functions.push(test_function(
+            "peek_limit",
+            ReceiverKind::None,
+            vec![header_parameter(
+                "thing",
+                false,
+                Type::Named("MysteryHeader".to_string()),
+            )],
+            Type::u16(),
+            vec![Stmt::TailExpr(Expr::Field {
+                base: Box::new(Expr::Var("thing".to_string())),
+                field: "limit".to_string(),
+            })],
+        ));
+
+        let error = PackedStructLoweringPass
+            .run(&mut module)
+            .expect_err("ambiguous packed access must fail closed");
+        let message = error.to_string();
+        assert!(message.contains("cannot resolve packed field `.limit`"), "{message}");
+        assert!(message.contains("MysteryHeader"), "{message}");
+        assert!(message.contains("function `peek_limit`"), "{message}");
+        assert!(message.contains("--no-lower-packed"), "{message}");
     }
 }

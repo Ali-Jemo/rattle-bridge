@@ -17,7 +17,7 @@ use rb_ir::{
     BinaryOperator, Expr, Function, Literal, Module, OverflowBehavior, Pattern, Stmt, Type,
     UnaryOperator,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 // ============================================================================
@@ -283,6 +283,31 @@ impl AbsVal {
             width,
             u: IntervalU { lo, hi },
             s: IntervalS { lo: width.smin(), hi: width.smax() },
+            t: TNum::unknown(width),
+        }
+        .reduce()
+    }
+
+    /// Build an abstract value from a signed range. Ranges fully inside the
+    /// negative or positive half map to the corresponding unsigned bit-pattern
+    /// interval; cross-zero ranges keep the signed interval and widen unsigned
+    /// to the full bit width (two disjoint bit-pattern islands).
+    pub fn range_s(width: BitWidth, lo: i128, hi: i128) -> Self {
+        if lo > hi || lo < width.smin() || hi > width.smax() {
+            return AbsVal::top(width);
+        }
+        let m = width.mask();
+        let u = if lo >= 0 {
+            IntervalU { lo: lo as u128, hi: hi as u128 }
+        } else if hi < 0 {
+            IntervalU { lo: (lo as u128) & m, hi: (hi as u128) & m }
+        } else {
+            IntervalU { lo: 0, hi: m }
+        };
+        AbsVal::Live {
+            width,
+            u,
+            s: IntervalS { lo, hi },
             t: TNum::unknown(width),
         }
         .reduce()
@@ -753,6 +778,35 @@ impl AbsVal {
             .reduce()
         }
     }
+
+    /// Cast that understands source signedness. Widening a signed value must
+    /// sign-extend, which the bit-pattern-only `abs_cast` cannot see.
+    pub fn abs_cast_typed(self, target: BitWidth, src_signed: bool, _target_signed: bool) -> Self {
+        let AbsVal::Live { width: src_w, s, .. } = self else {
+            return AbsVal::Bottom;
+        };
+        if !src_signed || target.bits() <= src_w.bits() {
+            return self.abs_cast(target);
+        }
+        let mt = target.mask();
+        let (u, s_out) = if s.hi < 0 {
+            (
+                IntervalU { lo: (s.lo as u128) & mt, hi: (s.hi as u128) & mt },
+                s,
+            )
+        } else if s.lo >= 0 {
+            (IntervalU { lo: s.lo as u128, hi: s.hi as u128 }, s)
+        } else {
+            (IntervalU { lo: 0, hi: mt }, s)
+        };
+        AbsVal::Live {
+            width: target,
+            u,
+            s: s_out,
+            t: TNum::unknown(target),
+        }
+        .reduce()
+    }
 }
 
 // ============================================================================
@@ -765,10 +819,14 @@ pub enum ObligationKind {
     NoSubUnderflow,
     NoMulOverflow,
     DivByZero,
+    DivOverflow,
+    NegOverflow,
     ShiftInBounds { bit_width: u32 },
     ArrayBounds { len: usize },
     Alignment { align: u128 },
     SignedArithmetic,
+    CallPrecondition,
+    UnsupportedControlFlow,
 }
 
 impl fmt::Display for ObligationKind {
@@ -778,10 +836,14 @@ impl fmt::Display for ObligationKind {
             ObligationKind::NoSubUnderflow => write!(f, "no_sub_underflow"),
             ObligationKind::NoMulOverflow => write!(f, "no_mul_overflow"),
             ObligationKind::DivByZero => write!(f, "div_by_zero_free"),
+            ObligationKind::DivOverflow => write!(f, "no_div_overflow"),
+            ObligationKind::NegOverflow => write!(f, "no_neg_overflow"),
             ObligationKind::ShiftInBounds { bit_width } => write!(f, "shift_in_bounds(<{bit_width})"),
             ObligationKind::ArrayBounds { len } => write!(f, "array_bounds(<{len})"),
             ObligationKind::Alignment { align } => write!(f, "aligned({align})"),
             ObligationKind::SignedArithmetic => write!(f, "signed_arithmetic_unsupported"),
+            ObligationKind::CallPrecondition => write!(f, "call_precondition"),
+            ObligationKind::UnsupportedControlFlow => write!(f, "unsupported_control_flow"),
         }
     }
 }
@@ -1087,6 +1149,29 @@ fn stmts_involve_signed_integer(stmts: &[Stmt]) -> bool {
     })
 }
 
+fn contains_unmodeled_control_flow(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Loop { .. } | Stmt::WhileLet { .. } => true,
+        Stmt::While { body, .. } | Stmt::For { body, .. } => contains_unmodeled_control_flow(body),
+        Stmt::If { then_branch, else_branch, .. } => {
+            contains_unmodeled_control_flow(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(contains_unmodeled_control_flow)
+        }
+        Stmt::IfLet { then_branch, else_branch, .. } => {
+            contains_unmodeled_control_flow(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(contains_unmodeled_control_flow)
+        }
+        Stmt::Match { arms, .. } => arms
+            .iter()
+            .any(|arm| contains_unmodeled_control_flow(&arm.body)),
+        _ => false,
+    })
+}
+
 fn function_involves_signed_integer(func: &Function) -> bool {
     func.parameters
         .iter()
@@ -1110,10 +1195,19 @@ struct Analyzer<'a> {
     loop_invariants: Vec<LoopInvariantSynthesis>,
     counterexamples: Vec<CounterexampleWitness>,
     has_bitops: bool,
+    signed_vars: HashSet<String>,
+    var_types: HashMap<String, Type>,
+    signed_context: bool,
+    signed_unmodeled: bool,
 }
 
 impl<'a> Analyzer<'a> {
-    fn new(module: &'a Module, func: &Function, call_depth: usize) -> Self {
+    fn new(
+        module: &'a Module,
+        func: &Function,
+        call_depth: usize,
+        struct_target: Option<&str>,
+    ) -> Self {
         let mut thresholds: Vec<u128> = KERNEL_THRESHOLDS.to_vec();
         collect_literals_stmts(&func.body, &mut thresholds);
         let mut array_lens = HashMap::new();
@@ -1146,6 +1240,19 @@ impl<'a> Analyzer<'a> {
             }
         }
 
+        let mut signed_vars = HashSet::new();
+        let mut var_types = HashMap::new();
+        for p in &func.parameters {
+            var_types.insert(p.name.clone(), p.ty.clone());
+            if matches!(p.ty, Type::Integer { signed: true, .. }) {
+                signed_vars.insert(p.name.clone());
+            }
+        }
+        if let Some(target) = struct_target {
+            var_types.insert("self".to_string(), Type::Named(target.to_string()));
+        }
+        let signed_context = function_involves_signed_integer(func);
+
         Self {
             module,
             call_depth,
@@ -1161,13 +1268,17 @@ impl<'a> Analyzer<'a> {
             loop_invariants: Vec::new(),
             counterexamples: Vec::new(),
             has_bitops: false,
+            signed_vars,
+            var_types,
+            signed_context,
+            signed_unmodeled: false,
         }
     }
 
     fn eval_const_expr(expr: &Expr, w: BitWidth, consts: &HashMap<String, AbsVal>) -> Option<AbsVal> {
         match expr {
             Expr::Literal(Literal::Unsigned(n)) => Some(AbsVal::constant(w, *n)),
-            Expr::Literal(Literal::Int(n)) if *n >= 0 => Some(AbsVal::constant(w, *n as u128)),
+            Expr::Literal(Literal::Int(n)) => Some(AbsVal::constant(w, *n as u128)),
             Expr::Var(name) => consts.get(name).copied(),
             Expr::Binary { op, left, right, .. } => {
                 let l = Self::eval_const_expr(left, w, consts)?;
@@ -1193,6 +1304,361 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn resolve_struct(&self, ty: &Type) -> Option<&rb_ir::StructDef> {
+        match ty {
+            Type::Struct(id) => self.module.structs.iter().find(|s| s.id == *id),
+            Type::Named(name) => self.module.structs.iter().find(|s| &s.name == name),
+            Type::Reference { target, .. } | Type::Pointer { target, .. } => {
+                self.resolve_struct(target)
+            }
+            _ => None,
+        }
+    }
+
+    fn expr_static_type(&self, expr: &Expr) -> Option<Type> {
+        match expr {
+            Expr::Var(name) => self.var_types.get(name).cloned(),
+            Expr::Cast { ty, .. } => Some(ty.clone()),
+            Expr::Field { base, field } => self.field_type(base, field),
+            Expr::Call { callee, .. } => self
+                .module
+                .functions
+                .iter()
+                .find(|f| &f.name == callee)
+                .map(|f| f.return_type.clone()),
+            Expr::MethodCall { receiver, method, .. } => {
+                self.method_return_type(receiver, method)
+            }
+            _ => None,
+        }
+    }
+
+    fn field_type(&self, base: &Expr, field: &str) -> Option<Type> {
+        let base_ty = self.expr_static_type(base)?;
+        let def = self.resolve_struct(&base_ty)?;
+        def.fields
+            .iter()
+            .find(|f| f.name == field)
+            .map(|f| f.ty.clone())
+    }
+
+    fn method_return_type(&self, receiver: &Expr, method: &str) -> Option<Type> {
+        if matches!(
+            method,
+            "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "wrapping_neg"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul"
+                | "saturating_neg"
+                | "abs"
+        ) {
+            return self.expr_static_type(receiver);
+        }
+        for imp in &self.module.impls {
+            if let Some(f) = imp.methods.iter().find(|f| f.name == method) {
+                return Some(f.return_type.clone());
+            }
+        }
+        self.module
+            .functions
+            .iter()
+            .find(|f| f.name == method)
+            .map(|f| f.return_type.clone())
+    }
+
+    fn const_is_signed(&self, name: &str) -> bool {
+        self.module
+            .consts
+            .iter()
+            .find(|c| c.name == name)
+            .is_some_and(|c| type_involves_signed_integer(&c.ty))
+    }
+
+    fn expr_is_signed(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Var(name) => {
+                self.signed_vars.contains(name)
+                    || self
+                        .var_types
+                        .get(name)
+                        .is_some_and(type_involves_signed_integer)
+                    || self.const_is_signed(name)
+            }
+            Expr::Literal(Literal::Int(_)) => true,
+            Expr::Literal(_) => false,
+            Expr::Cast { ty, .. } => type_involves_signed_integer(ty),
+            Expr::Binary { op, left, right, .. } => match op {
+                BinaryOperator::LogicalAnd
+                | BinaryOperator::LogicalOr
+                | BinaryOperator::Equal
+                | BinaryOperator::NotEqual
+                | BinaryOperator::Greater
+                | BinaryOperator::Less
+                | BinaryOperator::GreaterEqual
+                | BinaryOperator::LessEqual => false,
+                _ => self.expr_is_signed(left) || self.expr_is_signed(right),
+            },
+            Expr::Unary { op, operand } => match op {
+                UnaryOperator::Negate => {
+                    self.expr_is_signed(operand)
+                        || matches!(operand.as_ref(), Expr::Literal(Literal::Unsigned(_)))
+                }
+                UnaryOperator::Not => false,
+                _ => self.expr_is_signed(operand),
+            },
+            Expr::Try(operand) => self.expr_is_signed(operand),
+            Expr::Call { callee, .. } => self
+                .module
+                .functions
+                .iter()
+                .find(|f| &f.name == callee)
+                .is_some_and(|f| type_involves_signed_integer(&f.return_type)),
+            Expr::Field { base, field } => self
+                .field_type(base, field)
+                .is_some_and(|ty| type_involves_signed_integer(&ty))
+                || self.expr_is_signed(base),
+            Expr::MethodCall { receiver, method, .. } => self
+                .method_return_type(receiver, method)
+                .is_some_and(|ty| type_involves_signed_integer(&ty))
+                || self.expr_is_signed(receiver),
+            Expr::Index { base, .. } => {
+                match self.expr_static_type(base) {
+                    Some(Type::Array { element, .. }) | Some(Type::Slice { element }) => {
+                        type_involves_signed_integer(&element)
+                    }
+                    _ => self.expr_is_signed(base),
+                }
+            }
+            Expr::If { then_branch, else_branch, .. } => {
+                if let Some(Stmt::TailExpr(e)) | Some(Stmt::Return(Some(e))) =
+                    then_branch.iter().rev().find(|s| {
+                        matches!(s, Stmt::TailExpr(_) | Stmt::Return(_))
+                    })
+                {
+                    if self.expr_is_signed(e) {
+                        return true;
+                    }
+                }
+                else_branch.as_deref().is_some_and(|stmts| {
+                    stmts.iter().rev().any(|s| match s {
+                        Stmt::TailExpr(e) | Stmt::Return(Some(e)) => self.expr_is_signed(e),
+                        _ => false,
+                    })
+                })
+            }
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => stmts
+                .iter()
+                .rev()
+                .find_map(|s| match s {
+                    Stmt::TailExpr(e) => Some(self.expr_is_signed(e)),
+                    _ => None,
+                })
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn expr_is_definitely_unsigned(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Var(name) => {
+                if self.signed_vars.contains(name) {
+                    return false;
+                }
+                if self.const_is_signed(name) {
+                    return false;
+                }
+                self.var_types
+                    .get(name)
+                    .is_some_and(|ty| {
+                        matches!(
+                            ty,
+                            Type::Integer { signed: false, .. } | Type::Usize | Type::Bool
+                        )
+                    })
+            }
+            Expr::Literal(Literal::Bool(_)) => true,
+            Expr::Cast { ty, .. } => matches!(
+                ty,
+                Type::Integer { signed: false, .. } | Type::Usize | Type::Bool
+            ),
+            Expr::Binary { op, left, right, .. } => match op {
+                BinaryOperator::Equal
+                | BinaryOperator::NotEqual
+                | BinaryOperator::Greater
+                | BinaryOperator::Less
+                | BinaryOperator::GreaterEqual
+                | BinaryOperator::LessEqual
+                | BinaryOperator::LogicalAnd
+                | BinaryOperator::LogicalOr => true,
+                _ => {
+                    self.expr_is_definitely_unsigned(left)
+                        && self.expr_is_definitely_unsigned(right)
+                }
+            },
+            Expr::Unary { op: UnaryOperator::Not, .. } => true,
+            Expr::Call { callee, .. } => self
+                .module
+                .functions
+                .iter()
+                .find(|f| &f.name == callee)
+                .is_some_and(|f| {
+                    matches!(
+                        f.return_type,
+                        Type::Integer { signed: false, .. } | Type::Usize | Type::Bool
+                    )
+                }),
+            Expr::Field { base, field } => self.field_type(base, field).is_some_and(|ty| {
+                matches!(
+                    ty,
+                    Type::Integer { signed: false, .. } | Type::Usize | Type::Bool
+                )
+            }),
+            Expr::Index { base, .. } => match self.expr_static_type(base) {
+                Some(Type::Array { element, .. }) | Some(Type::Slice { element }) => matches!(
+                    *element,
+                    Type::Integer { signed: false, .. } | Type::Usize | Type::Bool
+                ),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn operands_are_definitely_unsigned(&self, left: &Expr, right: &Expr) -> bool {
+        let is_unsigned_literal = |expr: &Expr| {
+            matches!(expr, Expr::Literal(Literal::Unsigned(_)))
+        };
+        (self.expr_is_definitely_unsigned(left)
+            && (self.expr_is_definitely_unsigned(right) || is_unsigned_literal(right)))
+            || (self.expr_is_definitely_unsigned(right)
+                && (self.expr_is_definitely_unsigned(left) || is_unsigned_literal(left)))
+    }
+
+    fn abs_is_small_nonnegative_constant(val: AbsVal) -> bool {
+        match val {
+            AbsVal::Live { width, u, s, .. } => {
+                u.lo == u.hi
+                    && u.lo <= width.smax() as u128
+                    && s.lo == s.hi
+                    && s.lo == u.lo as i128
+            }
+            AbsVal::Bottom => true,
+        }
+    }
+
+    /// Boundary of the signed model: fields and methods are handled only when
+    /// their result type resolves statically. An unresolved field/method call
+    /// (or a signed shift) keeps the whole function fail-closed under one
+    /// `SignedArithmetic` obligation instead of guessing at semantics.
+    fn expr_has_unmodeled_signed(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Field { base, field } => {
+                (self.field_type(base, field).is_none() && !self.expr_is_signed(base))
+                    || self.expr_has_unmodeled_signed(base)
+            }
+            Expr::MethodCall { receiver, method, args } => {
+                (self.method_return_type(receiver, method).is_none()
+                    && !self.expr_is_signed(receiver))
+                    || self.expr_has_unmodeled_signed(receiver)
+                    || args.iter().any(|a| self.expr_has_unmodeled_signed(a))
+            }
+            Expr::Binary { left, right, .. } => {
+                self.expr_has_unmodeled_signed(left) || self.expr_has_unmodeled_signed(right)
+            }
+            Expr::Unary { operand, .. } | Expr::Try(operand) => {
+                self.expr_has_unmodeled_signed(operand)
+            }
+            Expr::Cast { expr, .. } => self.expr_has_unmodeled_signed(expr),
+            Expr::Call { args, .. } => args.iter().any(|a| self.expr_has_unmodeled_signed(a)),
+            Expr::Index { base, index } => {
+                self.expr_has_unmodeled_signed(base) || self.expr_has_unmodeled_signed(index)
+            }
+            Expr::If { condition, then_branch, else_branch } => {
+                self.expr_has_unmodeled_signed(condition)
+                    || Self::stmts_have_unmodeled_signed(self, then_branch)
+                    || else_branch.as_deref().is_some_and(|stmts| {
+                        Self::stmts_have_unmodeled_signed(self, stmts)
+                    })
+            }
+            Expr::Match { scrutinee, arms } => {
+                self.expr_has_unmodeled_signed(scrutinee)
+                    || arms.iter().any(|arm| {
+                        arm.guard
+                            .as_ref()
+                            .is_some_and(|g| self.expr_has_unmodeled_signed(g))
+                            || Self::stmts_have_unmodeled_signed(self, &arm.body)
+                    })
+            }
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
+                Self::stmts_have_unmodeled_signed(self, stmts)
+            }
+            Expr::ArrayInit(items) | Expr::Tuple(items) => {
+                items.iter().any(|e| self.expr_has_unmodeled_signed(e))
+            }
+            Expr::ArrayRepeat { value, .. } => self.expr_has_unmodeled_signed(value),
+            Expr::StructInit { fields, .. } => fields
+                .iter()
+                .any(|(_, value)| self.expr_has_unmodeled_signed(value)),
+            Expr::Range { start, end, .. } => {
+                start
+                    .as_deref()
+                    .is_some_and(|e| self.expr_has_unmodeled_signed(e))
+                    || end
+                        .as_deref()
+                        .is_some_and(|e| self.expr_has_unmodeled_signed(e))
+            }
+            _ => false,
+        }
+    }
+
+    fn stmts_have_unmodeled_signed(&self, stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|stmt| match stmt {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::CompoundAssign { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::TailExpr(value) => self.expr_has_unmodeled_signed(value),
+            Stmt::Return(Some(value)) => self.expr_has_unmodeled_signed(value),
+            Stmt::If { condition, then_branch, else_branch } => {
+                self.expr_has_unmodeled_signed(condition)
+                    || self.stmts_have_unmodeled_signed(then_branch)
+                    || else_branch
+                        .as_deref()
+                        .is_some_and(|s| self.stmts_have_unmodeled_signed(s))
+            }
+            Stmt::While { condition, body } => {
+                self.expr_has_unmodeled_signed(condition) || self.stmts_have_unmodeled_signed(body)
+            }
+            Stmt::WhileLet { expr, body, .. } => {
+                self.expr_has_unmodeled_signed(expr) || self.stmts_have_unmodeled_signed(body)
+            }
+            Stmt::For { iter, body, .. } => {
+                self.expr_has_unmodeled_signed(iter) || self.stmts_have_unmodeled_signed(body)
+            }
+            Stmt::Loop { body } => self.stmts_have_unmodeled_signed(body),
+            Stmt::IfLet { expr, then_branch, else_branch, .. } => {
+                self.expr_has_unmodeled_signed(expr)
+                    || self.stmts_have_unmodeled_signed(then_branch)
+                    || else_branch
+                        .as_deref()
+                        .is_some_and(|s| self.stmts_have_unmodeled_signed(s))
+            }
+            Stmt::Match { scrutinee, arms } => {
+                self.expr_has_unmodeled_signed(scrutinee)
+                    || arms.iter().any(|arm| {
+                        arm.guard
+                            .as_ref()
+                            .is_some_and(|g| self.expr_has_unmodeled_signed(g))
+                            || self.stmts_have_unmodeled_signed(&arm.body)
+                    })
+            }
+            _ => false,
+        })
+    }
+
     fn remember_array_len(&mut self, name: &str, len: usize) {
         self.array_lens.insert(name.to_string(), len);
         self.thresholds.push(len as u128);
@@ -1211,6 +1677,8 @@ impl<'a> Analyzer<'a> {
                     | ObligationKind::NoSubUnderflow
                     | ObligationKind::NoMulOverflow
                     | ObligationKind::DivByZero
+                    | ObligationKind::DivOverflow
+                    | ObligationKind::NegOverflow
                     | ObligationKind::ShiftInBounds { .. }
             ) {
                 obligation.status = ProofStatus::Unproven {
@@ -1231,6 +1699,9 @@ impl<'a> Analyzer<'a> {
         let mut out = env.clone();
         match cond {
             Expr::Binary { op, left, right, .. } => {
+                if self.expr_is_signed(left) || self.expr_is_signed(right) {
+                    return Some(out);
+                }
                 let eff_op = if truth {
                     *op
                 } else {
@@ -1389,8 +1860,173 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn clause_operand(
+        &self,
+        raw: &str,
+        callee: &Function,
+        arg_vals: &[AbsVal],
+    ) -> Option<AbsVal> {
+        let raw = raw.trim().trim_start_matches('(').trim_end_matches(')').trim();
+        if let Some(index) = callee.parameters.iter().position(|p| p.name == raw) {
+            return arg_vals.get(index).copied();
+        }
+        parse_u128_lit(raw).map(|value| AbsVal::constant(BitWidth::W64, value))
+    }
+
+    fn compare_abs(&self, left: AbsVal, right: AbsVal, op: &str) -> Option<bool> {
+        let (AbsVal::Live { u: lu, .. }, AbsVal::Live { u: ru, .. }) = (left, right) else {
+            return None;
+        };
+        match op {
+            "<=" => {
+                if lu.hi <= ru.lo {
+                    Some(true)
+                } else if lu.lo > ru.hi {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ">=" => {
+                if lu.lo >= ru.hi {
+                    Some(true)
+                } else if lu.hi < ru.lo {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            "<" => {
+                if lu.hi < ru.lo {
+                    Some(true)
+                } else if lu.lo >= ru.hi {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ">" => {
+                if lu.lo > ru.hi {
+                    Some(true)
+                } else if lu.hi <= ru.lo {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            "==" => {
+                if lu.lo == lu.hi && ru.lo == ru.hi && lu.lo == ru.lo {
+                    Some(true)
+                } else if lu.hi < ru.lo || ru.hi < lu.lo {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            "!=" => {
+                if lu.hi < ru.lo || ru.hi < lu.lo {
+                    Some(true)
+                } else if lu.lo == lu.hi && ru.lo == ru.hi && lu.lo == ru.lo {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn clause_holds(
+        &self,
+        clause: &str,
+        callee: &Function,
+        arg_vals: &[AbsVal],
+    ) -> Option<bool> {
+        let expr = clause.trim();
+        let ops = [
+            ("<=", "<="),
+            ("≤", "<="),
+            (">=", ">="),
+            ("≥", ">="),
+            ("!=", "!="),
+            ("≢", "!="),
+            ("==", "=="),
+            ("≡", "=="),
+            ("<", "<"),
+            (">", ">"),
+        ];
+        for (symbol, normalized) in ops {
+            if let Some((left, right)) = expr.split_once(symbol) {
+                let left_val = self.clause_operand(left, callee, arg_vals)?;
+                let right_val = self.clause_operand(right, callee, arg_vals)?;
+                return self.compare_abs(left_val, right_val, normalized);
+            }
+        }
+        None
+    }
+
+    fn check_call_preconditions(
+        &mut self,
+        callee_name: &str,
+        callee: &Function,
+        arg_vals: &[AbsVal],
+    ) {
+        if callee.contracts.requires.is_empty() {
+            return;
+        }
+        let mut all_proved = true;
+        let mut violated = false;
+        for clause in &callee.contracts.requires {
+            match self.clause_holds(&clause.expression, callee, arg_vals) {
+                Some(true) => {}
+                Some(false) => {
+                    all_proved = false;
+                    violated = true;
+                }
+                None => all_proved = false,
+            }
+        }
+        let status = if all_proved {
+            ProofStatus::Discharged
+        } else if violated {
+            ProofStatus::Unproven {
+                reason: "callee precondition may be violated".to_string(),
+            }
+        } else {
+            ProofStatus::Unproven {
+                reason: "callee precondition not provable".to_string(),
+            }
+        };
+        self.record_obligation(
+            ObligationKind::CallPrecondition,
+            format!("call {callee_name} requires"),
+            status,
+        );
+        if violated {
+            let assignments = callee
+                .parameters
+                .iter()
+                .enumerate()
+                .filter_map(|(index, parameter)| match arg_vals.get(index).copied() {
+                    Some(AbsVal::Live { u, .. }) if u.lo == u.hi => {
+                        Some((parameter.name.clone(), u.lo.min(u64::MAX as u128) as u64))
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.record_counterexample(
+                "call_precondition",
+                format!("call to {callee_name} may violate requires"),
+                assignments,
+            );
+        }
+    }
+
     fn push_rel_guard(&mut self, cond: &Expr, take_true: bool) {
         if let Expr::Binary { op, left, right, .. } = cond {
+            if self.expr_is_signed(left) || self.expr_is_signed(right) {
+                return;
+            }
             if let (Some(ln), Some(rn)) = (Self::expr_place_key(left), Self::expr_place_key(right)) {
                 let eff = if take_true {
                     *op
@@ -1429,7 +2065,7 @@ impl<'a> Analyzer<'a> {
     fn eval_expr_pure(&self, expr: &Expr, env: &AbsEnv) -> AbsVal {
         match expr {
             Expr::Literal(Literal::Unsigned(n)) => AbsVal::constant(BitWidth::W64, *n),
-            Expr::Literal(Literal::Int(n)) if *n >= 0 => AbsVal::constant(BitWidth::W64, *n as u128),
+            Expr::Literal(Literal::Int(n)) => AbsVal::constant(BitWidth::W64, *n as u128),
             Expr::Literal(Literal::Bool(b)) => AbsVal::constant(BitWidth::W8, if *b { 1 } else { 0 }),
             Expr::Var(name) => env
                 .get(name)
@@ -1467,7 +2103,11 @@ impl<'a> Analyzer<'a> {
             Expr::Cast { expr, ty } => {
                 let v = self.eval_expr_pure(expr, env);
                 let w = BitWidth::from_type(ty).unwrap_or(BitWidth::W64);
-                v.abs_cast(w)
+                v.abs_cast_typed(
+                    w,
+                    self.expr_is_signed(expr),
+                    type_involves_signed_integer(ty),
+                )
             }
             _ => AbsVal::top(BitWidth::W64),
         }
@@ -1475,9 +2115,115 @@ impl<'a> Analyzer<'a> {
 
     fn eval_expr(&mut self, expr: &Expr, env: &AbsEnv) -> AbsVal {
         match expr {
+            Expr::Unary { op: UnaryOperator::Negate, operand } => {
+                let operand_signed = self.expr_is_signed(operand)
+                    || matches!(operand.as_ref(), Expr::Literal(Literal::Unsigned(_)));
+                let v = self.eval_expr(operand, env);
+                if !operand_signed {
+                    return AbsVal::top(v.width());
+                }
+                let AbsVal::Live { width: w, s, .. } = v else {
+                    return if v.is_bottom() { AbsVal::Bottom } else { AbsVal::top(v.width()) };
+                };
+                let (lo, hi) = match (s.lo.checked_neg(), s.hi.checked_neg()) {
+                    (Some(lo), Some(hi)) => (lo, hi),
+                    _ => {
+                        self.record_obligation(
+                            ObligationKind::NegOverflow,
+                            format!("neg([{},{}])", s.lo, s.hi),
+                            ProofStatus::Unproven {
+                                reason: "signed negation overflows".to_string(),
+                            },
+                        );
+                        return AbsVal::top(w);
+                    }
+                };
+                let ok = s.lo > w.smin() && lo >= w.smin() && hi <= w.smax();
+                if !ok {
+                    let mut assigns = Vec::new();
+                    if let Some(name) = Self::expr_place_key(operand) {
+                        assigns.push((name, Self::signed_witness(s.lo)));
+                    }
+                    self.record_counterexample(
+                        "no_neg_overflow",
+                        "signed negation overflows".to_string(),
+                        assigns,
+                    );
+                    self.record_obligation(
+                        ObligationKind::NegOverflow,
+                        format!("neg([{},{}])", s.lo, s.hi),
+                        ProofStatus::Unproven {
+                            reason: format!(
+                                "signed negation range [{lo},{hi}] does not fit [{},{}]",
+                                w.smin(),
+                                w.smax()
+                            ),
+                        },
+                    );
+                    return AbsVal::top(w);
+                }
+                self.record_obligation(
+                    ObligationKind::NegOverflow,
+                    format!("neg([{},{}])", s.lo, s.hi),
+                    ProofStatus::Discharged,
+                );
+                AbsVal::range_s(w, lo, hi)
+            }
             Expr::Binary { op, left, right, overflow } => {
+                let signed_operands = self.expr_is_signed(left) || self.expr_is_signed(right);
                 let l = self.eval_expr(left, env);
                 let r = self.eval_expr(right, env);
+                let arithmetic = matches!(
+                    op,
+                    BinaryOperator::Add
+                        | BinaryOperator::Subtract
+                        | BinaryOperator::Multiply
+                        | BinaryOperator::Divide
+                        | BinaryOperator::Remainder
+                        | BinaryOperator::ShiftLeft
+                        | BinaryOperator::ShiftRight
+                );
+                let mut signed_op = signed_operands;
+                if arithmetic
+                    && !signed_op
+                    && self.signed_context
+                    && !self.operands_are_definitely_unsigned(left, right)
+                {
+                    let small_constants = !matches!(
+                        op,
+                        BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight
+                    ) && Self::abs_is_small_nonnegative_constant(l)
+                        && Self::abs_is_small_nonnegative_constant(r);
+                    if small_constants {
+                        signed_op = true;
+                    } else {
+                        self.signed_unmodeled = true;
+                        return if l.is_bottom() || r.is_bottom() {
+                            AbsVal::Bottom
+                        } else {
+                            AbsVal::top(l.width())
+                        };
+                    }
+                }
+                if signed_op {
+                    match op {
+                        BinaryOperator::Add
+                        | BinaryOperator::Subtract
+                        | BinaryOperator::Multiply => {
+                            return self.eval_signed_arithmetic(
+                                *op, l, r, *overflow, left, right,
+                            );
+                        }
+                        BinaryOperator::Divide | BinaryOperator::Remainder => {
+                            return self.eval_signed_divrem(*op, l, r, left, right);
+                        }
+                        BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
+                            self.signed_unmodeled = true;
+                            return AbsVal::top(l.width());
+                        }
+                        _ => {}
+                    }
+                }
                 if let (AbsVal::Live { width: w, u: lu, .. }, AbsVal::Live { u: ru, .. }) = (l, r) {
                     let check_ov = *overflow != OverflowBehavior::Wrapping;
                     match op {
@@ -1684,7 +2430,8 @@ impl<'a> Analyzer<'a> {
                 let arg_vals: Vec<AbsVal> = args.iter().map(|a| self.eval_expr(a, env)).collect();
                 if self.call_depth < 3 {
                     if let Some(target_fn) = self.module.functions.iter().find(|f| f.name == *callee) {
-                        let mut sub = Analyzer::new(self.module, target_fn, self.call_depth + 1);
+                        self.check_call_preconditions(callee, target_fn, &arg_vals);
+                        let mut sub = Analyzer::new(self.module, target_fn, self.call_depth + 1, None);
                         let mut sub_env: AbsEnv = HashMap::new();
                         for (i, p) in target_fn.parameters.iter().enumerate() {
                             let v = arg_vals
@@ -1693,7 +2440,12 @@ impl<'a> Analyzer<'a> {
                                 .unwrap_or_else(|| AbsVal::top(BitWidth::from_type(&p.ty).unwrap_or(BitWidth::W64)));
                             sub_env.insert(p.name.clone(), v);
                         }
-                        seed_requires_into_env(target_fn, &mut sub_env, &mut sub.rel_ge);
+                        seed_requires_into_env(
+                            target_fn,
+                            &mut sub_env,
+                            &mut sub.rel_ge,
+                            &sub.signed_vars,
+                        );
                         let tail = sub.analyze_block(&target_fn.body, &mut sub_env);
                         let mut ret = tail;
                         for r in &sub.returns {
@@ -1710,19 +2462,262 @@ impl<'a> Analyzer<'a> {
             Expr::MethodCall { receiver, method, args } => {
                 let rv = self.eval_expr(receiver, env);
                 let av = args.first().map(|a| self.eval_expr(a, env)).unwrap_or(AbsVal::top(rv.width()));
-                match method.as_str() {
-                    "wrapping_add" | "saturating_add" => rv.abs_add(av),
-                    "wrapping_sub" | "saturating_sub" => rv.abs_sub(av),
-                    "wrapping_mul" | "saturating_mul" => rv.abs_mul(av),
-                    _ => AbsVal::top(BitWidth::W64),
+                if self.expr_is_signed(receiver) {
+                    match method.as_str() {
+                        "wrapping_add" => rv.abs_add(av),
+                        "wrapping_sub" => rv.abs_sub(av),
+                        "wrapping_mul" => rv.abs_mul(av),
+                        _ => {
+                            self.signed_unmodeled = true;
+                            AbsVal::top(rv.width())
+                        }
+                    }
+                } else {
+                    match method.as_str() {
+                        "wrapping_add" | "saturating_add" => rv.abs_add(av),
+                        "wrapping_sub" | "saturating_sub" => rv.abs_sub(av),
+                        "wrapping_mul" | "saturating_mul" => rv.abs_mul(av),
+                        _ => AbsVal::top(BitWidth::W64),
+                    }
                 }
             }
             Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
                 let mut local = env.clone();
                 self.analyze_block(stmts, &mut local)
             }
+            Expr::Cast { expr: inner, ty } => {
+                let target_signed = type_involves_signed_integer(ty);
+                if target_signed || self.expr_is_signed(inner) {
+                    let v = self.eval_expr(inner, env);
+                    let w = BitWidth::from_type(ty).unwrap_or(BitWidth::W64);
+                    v.abs_cast_typed(w, self.expr_is_signed(inner), target_signed)
+                } else {
+                    self.eval_expr_pure(expr, env)
+                }
+            }
             _ => self.eval_expr_pure(expr, env),
         }
+    }
+
+    fn signed_witness(value: i128) -> u64 {
+        (value as u128 & u64::MAX as u128) as u64
+    }
+
+    fn eval_signed_arithmetic(
+        &mut self,
+        op: BinaryOperator,
+        l: AbsVal,
+        r: AbsVal,
+        overflow: OverflowBehavior,
+        left: &Expr,
+        right: &Expr,
+    ) -> AbsVal {
+        if l.is_bottom() || r.is_bottom() {
+            return AbsVal::Bottom;
+        }
+        let (
+            AbsVal::Live { width: w, s: ls, .. },
+            AbsVal::Live { width: rw, s: rs, .. },
+        ) = (l, r)
+        else {
+            return AbsVal::top(l.width());
+        };
+        if rw != w {
+            return AbsVal::top(w);
+        }
+
+        let mut i128_overflow = false;
+        let (lo, hi, lo_pair, hi_pair) = match op {
+            BinaryOperator::Add => match (ls.lo.checked_add(rs.lo), ls.hi.checked_add(rs.hi)) {
+                (Some(lo), Some(hi)) => (lo, hi, (ls.lo, rs.lo), (ls.hi, rs.hi)),
+                _ => {
+                    i128_overflow = true;
+                    (0, 0, (ls.lo, rs.lo), (ls.hi, rs.hi))
+                }
+            },
+            BinaryOperator::Subtract => {
+                match (ls.lo.checked_sub(rs.hi), ls.hi.checked_sub(rs.lo)) {
+                    (Some(lo), Some(hi)) => (lo, hi, (ls.lo, rs.hi), (ls.hi, rs.lo)),
+                    _ => {
+                        i128_overflow = true;
+                        (0, 0, (ls.lo, rs.hi), (ls.hi, rs.lo))
+                    }
+                }
+            }
+            BinaryOperator::Multiply => {
+                let pairs = [
+                    (ls.lo, rs.lo),
+                    (ls.lo, rs.hi),
+                    (ls.hi, rs.lo),
+                    (ls.hi, rs.hi),
+                ];
+                let mut min: Option<(i128, (i128, i128))> = None;
+                let mut max: Option<(i128, (i128, i128))> = None;
+                for (a, b) in pairs {
+                    match a.checked_mul(b) {
+                        Some(product) => {
+                            if min.is_none_or(|(m, _)| product < m) {
+                                min = Some((product, (a, b)));
+                            }
+                            if max.is_none_or(|(m, _)| product > m) {
+                                max = Some((product, (a, b)));
+                            }
+                        }
+                        None => i128_overflow = true,
+                    }
+                }
+                match (min, max) {
+                    (Some((lo, lo_pair)), Some((hi, hi_pair))) => (lo, hi, lo_pair, hi_pair),
+                    _ => {
+                        i128_overflow = true;
+                        (0, 0, (ls.lo, rs.lo), (ls.hi, rs.hi))
+                    }
+                }
+            }
+            _ => return AbsVal::top(w),
+        };
+
+        let fits = !i128_overflow && lo >= w.smin() && hi <= w.smax();
+        let check_ov = overflow != OverflowBehavior::Wrapping;
+        let (kind, desc, trigger) = match op {
+            BinaryOperator::Add => (
+                ObligationKind::NoAddOverflow,
+                format!("add([{},{}], [{},{}])", ls.lo, ls.hi, rs.lo, rs.hi),
+                "signed addition overflows",
+            ),
+            BinaryOperator::Subtract => (
+                ObligationKind::NoSubUnderflow,
+                format!("sub([{},{}], [{},{}])", ls.lo, ls.hi, rs.lo, rs.hi),
+                "signed subtraction overflows",
+            ),
+            _ => (
+                ObligationKind::NoMulOverflow,
+                format!("mul([{},{}], [{},{}])", ls.lo, ls.hi, rs.lo, rs.hi),
+                "signed multiplication overflows",
+            ),
+        };
+
+        if !fits {
+            if check_ov {
+                let (wl, wr) = if i128_overflow || hi > w.smax() { hi_pair } else { lo_pair };
+                let mut assigns = Vec::new();
+                if let Some(name) = Self::expr_place_key(left) {
+                    assigns.push((name, Self::signed_witness(wl)));
+                }
+                if let Some(name) = Self::expr_place_key(right) {
+                    assigns.push((name, Self::signed_witness(wr)));
+                }
+                self.record_counterexample(&kind.to_string(), trigger.to_string(), assigns);
+                let reason = if i128_overflow {
+                    format!("{trigger}: result exceeds i128 range")
+                } else {
+                    format!(
+                        "{trigger}: range [{lo},{hi}] does not fit [{},{}]",
+                        w.smin(),
+                        w.smax()
+                    )
+                };
+                self.record_obligation(kind, desc, ProofStatus::Unproven { reason });
+            }
+            return AbsVal::top(w);
+        }
+        if check_ov {
+            self.record_obligation(kind, desc, ProofStatus::Discharged);
+        }
+        AbsVal::range_s(w, lo, hi)
+    }
+
+    fn eval_signed_divrem(
+        &mut self,
+        op: BinaryOperator,
+        l: AbsVal,
+        r: AbsVal,
+        left: &Expr,
+        right: &Expr,
+    ) -> AbsVal {
+        if l.is_bottom() || r.is_bottom() {
+            return AbsVal::Bottom;
+        }
+        let (
+            AbsVal::Live { width: w, s: ls, .. },
+            AbsVal::Live { width: rw, s: rs, .. },
+        ) = (l, r)
+        else {
+            return AbsVal::top(l.width());
+        };
+        if rw != w {
+            return AbsVal::top(w);
+        }
+
+        let divisor_nonzero = rs.lo > 0 || rs.hi < 0;
+        if !divisor_nonzero {
+            let mut assigns = Vec::new();
+            if let Some(name) = Self::expr_place_key(right) {
+                assigns.push((name, 0));
+            }
+            self.record_counterexample(
+                "div_by_zero",
+                "division/remainder by zero".to_string(),
+                assigns,
+            );
+        }
+        self.record_obligation(
+            ObligationKind::DivByZero,
+            format!("divisor([{},{}])", rs.lo, rs.hi),
+            if divisor_nonzero {
+                ProofStatus::Discharged
+            } else {
+                ProofStatus::Unproven {
+                    reason: "divisor range includes 0".to_string(),
+                }
+            },
+        );
+
+        let overflow_possible =
+            rs.lo <= -1 && rs.hi >= -1 && ls.lo <= w.smin() && ls.hi >= w.smin();
+        let (op_name, trig) = match op {
+            BinaryOperator::Divide => ("div", "signed division overflow"),
+            _ => ("rem", "signed remainder overflow"),
+        };
+        if overflow_possible {
+            let mut assigns = Vec::new();
+            if let Some(name) = Self::expr_place_key(left) {
+                assigns.push((name, Self::signed_witness(w.smin())));
+            }
+            if let Some(name) = Self::expr_place_key(right) {
+                assigns.push((name, Self::signed_witness(-1)));
+            }
+            self.record_counterexample(
+                "no_div_overflow",
+                format!("{trig}: MIN / -1"),
+                assigns,
+            );
+        }
+        self.record_obligation(
+            ObligationKind::DivOverflow,
+            format!("{op_name}([{},{}], [{},{}])", ls.lo, ls.hi, rs.lo, rs.hi),
+            if overflow_possible {
+                ProofStatus::Unproven {
+                    reason: if op == BinaryOperator::Divide {
+                        "MIN / -1 overflows".to_string()
+                    } else {
+                        "MIN % -1 overflows".to_string()
+                    },
+                }
+            } else {
+                ProofStatus::Discharged
+            },
+        );
+
+        if divisor_nonzero && !overflow_possible && ls.lo == ls.hi && rs.lo == rs.hi {
+            let result = if op == BinaryOperator::Divide {
+                ls.lo / rs.lo
+            } else {
+                ls.lo % rs.lo
+            };
+            return AbsVal::range_s(w, result, result);
+        }
+        AbsVal::top(w)
     }
 
     fn refine_pattern(pat: &Pattern, val: AbsVal) -> Option<AbsVal> {
@@ -1747,10 +2742,34 @@ impl<'a> Analyzer<'a> {
         for stmt in stmts {
             match stmt {
                 Stmt::Let { name, ty, value, .. } => {
+                    let inferred_signed = self.expr_is_signed(value);
+                    if ty.as_ref().is_some_and(type_involves_signed_integer) {
+                        self.signed_context = true;
+                    }
                     let mut v = self.eval_expr(value, env);
                     if let Some(t) = ty {
+                        let target_signed = type_involves_signed_integer(t);
                         if let Some(w) = BitWidth::from_type(t) {
-                            v = v.abs_cast(w);
+                            v = v.abs_cast_typed(w, inferred_signed, target_signed);
+                        }
+                        if target_signed {
+                            self.signed_vars.insert(name.clone());
+                            self.signed_context = true;
+                        } else {
+                            self.signed_vars.remove(name);
+                        }
+                        self.var_types.insert(name.clone(), t.clone());
+                    } else {
+                        if inferred_signed {
+                            self.signed_vars.insert(name.clone());
+                            self.signed_context = true;
+                        } else {
+                            self.signed_vars.remove(name);
+                        }
+                        if let Some(t) = self.expr_static_type(value) {
+                            self.var_types.insert(name.clone(), t);
+                        } else {
+                            self.var_types.remove(name);
                         }
                     }
                     env.insert(name.clone(), v);
@@ -1903,6 +2922,28 @@ impl<'a> Analyzer<'a> {
                         }
                     }
                 }
+                Stmt::IfLet { pattern, expr, then_branch, else_branch } => {
+                    let value = self.eval_expr(expr, env);
+                    let saved_rel = self.rel_ge.clone();
+                    let mut then_env = env.clone();
+                    if let Expr::Var(name) = expr {
+                        if let Some(refined) = Self::refine_pattern(pattern, value) {
+                            then_env.insert(name.clone(), refined);
+                        }
+                    }
+                    self.paths_explored += 1;
+                    let _ = self.analyze_block(then_branch, &mut then_env);
+                    self.harvested_envs.push(then_env.clone());
+                    self.rel_ge = saved_rel.clone();
+                    let mut else_env = env.clone();
+                    if let Some(else_stmts) = else_branch {
+                        self.paths_explored += 1;
+                        let _ = self.analyze_block(else_stmts, &mut else_env);
+                        self.harvested_envs.push(else_env.clone());
+                    }
+                    self.rel_ge = saved_rel;
+                    *env = join_env(&then_env, &else_env);
+                }
                 Stmt::Match { scrutinee, arms } => {
                     let sv = self.eval_expr(scrutinee, env);
                     let mut joined: Option<AbsEnv> = None;
@@ -2013,7 +3054,12 @@ fn parse_u128_lit(tok: &str) -> Option<u128> {
     }
 }
 
-fn seed_requires_into_env(func: &Function, env: &mut AbsEnv, rel_ge: &mut Vec<(String, String)>) {
+fn seed_requires_into_env(
+    func: &Function,
+    env: &mut AbsEnv,
+    rel_ge: &mut Vec<(String, String)>,
+    signed_vars: &HashSet<String>,
+) {
     for clause in &func.contracts.requires {
         let expr = clause.expression.trim();
         if let Some((lhs_raw, rhs_raw)) = expr.split_once("==").or_else(|| expr.split_once('≡')) {
@@ -2050,14 +3096,37 @@ fn seed_requires_into_env(func: &Function, env: &mut AbsEnv, rel_ge: &mut Vec<(S
                 if let Some(n) = parse_u128_lit(r) {
                     if let Some(cur) = env.get(l).copied() {
                         let w = cur.width();
-                        let refined = match norm {
-                            "<" if n > 0 => cur.meet(AbsVal::range_u(w, 0, n - 1)),
-                            "<=" => cur.meet(AbsVal::range_u(w, 0, n)),
-                            ">" if n < w.mask() => cur.meet(AbsVal::range_u(w, n + 1, w.mask())),
-                            ">=" => cur.meet(AbsVal::range_u(w, n, w.mask())),
-                            "!=" if n == 0 => cur.meet(AbsVal::range_u(w, 1, w.mask())),
-                            "==" => cur.meet(AbsVal::constant(w, n)),
-                            _ => cur,
+                        let refined = if signed_vars.contains(l) {
+                            let signed_n = i128::try_from(n).ok();
+                            match norm {
+                                "<" => signed_n.and_then(|n| n.checked_sub(1)).map(|hi| {
+                                    cur.meet(AbsVal::range_s(w, w.smin(), hi))
+                                }),
+                                "<=" => signed_n.map(|n| {
+                                    cur.meet(AbsVal::range_s(w, w.smin(), n))
+                                }),
+                                ">" => signed_n.and_then(|n| n.checked_add(1)).map(|lo| {
+                                    cur.meet(AbsVal::range_s(w, lo, w.smax()))
+                                }),
+                                ">=" => signed_n.map(|n| {
+                                    cur.meet(AbsVal::range_s(w, n, w.smax()))
+                                }),
+                                "==" => signed_n.map(|n| {
+                                    cur.meet(AbsVal::constant(w, n as u128))
+                                }),
+                                _ => None,
+                            }
+                            .unwrap_or(cur)
+                        } else {
+                            match norm {
+                                "<" if n > 0 => cur.meet(AbsVal::range_u(w, 0, n - 1)),
+                                "<=" => cur.meet(AbsVal::range_u(w, 0, n)),
+                                ">" if n < w.mask() => cur.meet(AbsVal::range_u(w, n + 1, w.mask())),
+                                ">=" => cur.meet(AbsVal::range_u(w, n, w.mask())),
+                                "!=" if n == 0 => cur.meet(AbsVal::range_u(w, 1, w.mask())),
+                                "==" => cur.meet(AbsVal::constant(w, n)),
+                                _ => cur,
+                            }
                         };
                         if !refined.is_bottom() {
                             env.insert(l.to_string(), refined);
@@ -2086,7 +3155,7 @@ pub fn analyze_function(module: &Module, func: &Function) -> FunctionAnalysis {
 
 pub fn analyze_function_scoped(module: &Module, func: &Function, struct_target: Option<&str>) -> FunctionAnalysis {
     let signed_usage = function_involves_signed_integer(func);
-    let mut analyzer = Analyzer::new(module, func, 0);
+    let mut analyzer = Analyzer::new(module, func, 0, struct_target);
     let mut entry: AbsEnv = HashMap::new();
     if let Some(sname) = struct_target {
         if let Some(sdef) = module.structs.iter().find(|s| s.name == sname) {
@@ -2110,7 +3179,7 @@ pub fn analyze_function_scoped(module: &Module, func: &Function, struct_target: 
         };
         entry.insert(p.name.clone(), init);
     }
-    seed_requires_into_env(func, &mut entry, &mut analyzer.rel_ge);
+    seed_requires_into_env(func, &mut entry, &mut analyzer.rel_ge, &analyzer.signed_vars);
 
     let tail_val = analyzer.analyze_block(&func.body, &mut entry);
     analyzer.harvested_envs.push(entry);
@@ -2120,13 +3189,40 @@ pub fn analyze_function_scoped(module: &Module, func: &Function, struct_target: 
         ret_val = ret_val.join(*r);
     }
 
-    if signed_usage {
+    let unmodeled_signed = signed_usage
+        && (analyzer.signed_unmodeled || analyzer.stmts_have_unmodeled_signed(&func.body));
+    if unmodeled_signed {
         analyzer.enforce_signed_guard();
+    }
+    let unmodeled_control_flow = contains_unmodeled_control_flow(&func.body);
+    if unmodeled_control_flow {
+        analyzer.record_obligation(
+            ObligationKind::UnsupportedControlFlow,
+            "loop/while-let control flow".to_string(),
+            ProofStatus::Unproven {
+                reason: "loop or while-let semantics are not modeled".to_string(),
+            },
+        );
     }
 
     let mut synthesized_ensures = Vec::new();
-    if !signed_usage {
-        if let AbsVal::Live { width, u, t, .. } = ret_val {
+    if !unmodeled_signed && !unmodeled_control_flow {
+        if signed_usage {
+            if let AbsVal::Live { width, s, t, .. } = ret_val {
+                if s.hi < width.smax() {
+                    synthesized_ensures.push(format!("result <= {}", s.hi));
+                }
+                if s.lo > width.smin() {
+                    synthesized_ensures.push(format!("result >= {}", s.lo));
+                }
+                for &align in &[4096u128, 64, 16, 8] {
+                    if t.is_aligned_to(align) && (s.lo != 0 || s.hi != 0) {
+                        synthesized_ensures.push(format!("(result & {}) ≡ 0", align - 1));
+                        break;
+                    }
+                }
+            }
+        } else if let AbsVal::Live { width, u, t, .. } = ret_val {
             if u.hi < width.mask() {
                 synthesized_ensures.push(format!("result <= {}", u.hi));
             }
@@ -3042,25 +4138,20 @@ mod tests {
         }
 
         let cert = analyze_module(&module);
-        assert_eq!(cert.total_obligations, 6);
+        assert_eq!(cert.total_obligations, 3);
         assert_eq!(cert.discharged_obligations, 0);
-        assert_eq!(cert.unproven_obligations, 6);
+        assert_eq!(cert.unproven_obligations, 3);
         assert_eq!(ObligationKind::SignedArithmetic.to_string(), "signed_arithmetic_unsupported");
 
         for ((name, _, _, _, expected_kind), analysis) in cases.iter().zip(&cert.functions) {
             assert_eq!(&analysis.name, name);
             assert_eq!(analysis.discharged_count(), 0, "{name}");
-            assert_eq!(analysis.obligations.len(), 2, "{name}");
+            assert_eq!(analysis.obligations.len(), 1, "{name}");
             assert!(analysis.synthesized_ensures.is_empty(), "{name}");
-            assert_eq!(
-                analysis
-                    .obligations
-                    .iter()
-                    .filter(|obligation| obligation.kind == ObligationKind::SignedArithmetic)
-                    .count(),
-                1,
-                "{name}"
-            );
+            assert!(!analysis
+                .obligations
+                .iter()
+                .any(|obligation| obligation.kind == ObligationKind::SignedArithmetic));
             let arithmetic = analysis
                 .obligations
                 .iter()
@@ -3068,13 +4159,267 @@ mod tests {
                 .expect("expected arithmetic obligation");
             assert!(matches!(
                 &arithmetic.status,
-                ProofStatus::Unproven { reason } if reason == SIGNED_UNSUPPORTED_REASON
+                ProofStatus::Unproven { reason } if reason.contains("signed")
             ));
-            assert!(analysis.obligations.iter().all(|obligation| matches!(
-                &obligation.status,
-                ProofStatus::Unproven { reason } if reason == SIGNED_UNSUPPORTED_REASON
-            )));
         }
+    }
+
+    #[test]
+    fn signed_small_constants_discharge_with_exact_signed_results() {
+        let cases = [
+            ("add_small", BinaryOperator::Add, 3i128, 4i128, 7i128),
+            ("sub_negative", BinaryOperator::Subtract, 3, 10, -7),
+            ("mul_negative", BinaryOperator::Multiply, -3, 4, -12),
+        ];
+        let mut module = Module { name: "signed_small".to_string(), ..Default::default() };
+        for (name, op, lhs, rhs, _) in &cases {
+            module.functions.push(test_function(
+                name,
+                vec![],
+                Type::i64(),
+                vec![
+                    Stmt::Let {
+                        name: "a".to_string(),
+                        mutable: false,
+                        ty: Some(Type::i64()),
+                        value: Expr::Literal(Literal::Int(*lhs)),
+                    },
+                    Stmt::Let {
+                        name: "b".to_string(),
+                        mutable: false,
+                        ty: Some(Type::i64()),
+                        value: Expr::Literal(Literal::Int(*rhs)),
+                    },
+                    Stmt::TailExpr(Expr::Binary {
+                        op: *op,
+                        left: Box::new(Expr::Var("a".to_string())),
+                        right: Box::new(Expr::Var("b".to_string())),
+                        overflow: OverflowBehavior::Panic,
+                    }),
+                ],
+            ));
+        }
+
+        let cert = analyze_module(&module);
+        assert_eq!(cert.total_obligations, 3);
+        assert_eq!(cert.discharged_obligations, 3);
+        assert_eq!(cert.unproven_obligations, 0);
+        for ((name, _, _, _, expected), analysis) in cases.iter().zip(&cert.functions) {
+            assert_eq!(&analysis.name, name);
+            assert!(matches!(
+                analysis.return_val,
+                AbsVal::Live { s, .. } if s.lo == *expected && s.hi == *expected
+            ), "{name} return value");
+            assert!(analysis.synthesized_ensures.contains(&format!("result <= {expected}")));
+            assert!(analysis.synthesized_ensures.contains(&format!("result >= {expected}")));
+            assert!(!analysis
+                .obligations
+                .iter()
+                .any(|obligation| obligation.kind == ObligationKind::SignedArithmetic));
+        }
+    }
+
+    #[test]
+    fn signed_constant_division_is_exact() {
+        let function = test_function(
+            "div_small",
+            vec![],
+            Type::i64(),
+            vec![
+                Stmt::Let {
+                    name: "a".to_string(),
+                    mutable: false,
+                    ty: Some(Type::i64()),
+                    value: Expr::Literal(Literal::Int(-7)),
+                },
+                Stmt::Let {
+                    name: "b".to_string(),
+                    mutable: false,
+                    ty: Some(Type::i64()),
+                    value: Expr::Literal(Literal::Int(2)),
+                },
+                Stmt::TailExpr(Expr::Binary {
+                    op: BinaryOperator::Divide,
+                    left: Box::new(Expr::Var("a".to_string())),
+                    right: Box::new(Expr::Var("b".to_string())),
+                    overflow: OverflowBehavior::Panic,
+                }),
+            ],
+        );
+        let mut module = Module { name: "signed_div".to_string(), ..Default::default() };
+        module.functions.push(function);
+
+        let cert = analyze_module(&module);
+        let analysis = &cert.functions[0];
+        assert_eq!(analysis.discharged_count(), 2);
+        assert_eq!(analysis.unproven_count(), 0);
+        assert!(matches!(
+            analysis.return_val,
+            AbsVal::Live { s, .. } if s.lo == -3 && s.hi == -3
+        ));
+    }
+
+    #[test]
+    fn signed_min_division_and_remainder_overflows_are_unproven() {
+        let mut module = Module { name: "signed_div_overflow".to_string(), ..Default::default() };
+        for (name, op) in [
+            ("divide_min_by_neg_one", BinaryOperator::Divide),
+            ("remainder_min_by_neg_one", BinaryOperator::Remainder),
+        ] {
+            module.functions.push(test_function(
+                name,
+                vec![],
+                Type::i64(),
+                vec![
+                    Stmt::Let {
+                        name: "x".to_string(),
+                        mutable: false,
+                        ty: Some(Type::i64()),
+                        value: Expr::Literal(Literal::Unsigned(1u128 << 63)),
+                    },
+                    Stmt::Let {
+                        name: "d".to_string(),
+                        mutable: false,
+                        ty: Some(Type::i64()),
+                        value: Expr::Literal(Literal::Int(-1)),
+                    },
+                    Stmt::TailExpr(Expr::Binary {
+                        op,
+                        left: Box::new(Expr::Var("x".to_string())),
+                        right: Box::new(Expr::Var("d".to_string())),
+                        overflow: OverflowBehavior::Panic,
+                    }),
+                ],
+            ));
+        }
+
+        let cert = analyze_module(&module);
+        assert_eq!(cert.total_obligations, 4);
+        assert_eq!(cert.discharged_obligations, 2);
+        assert_eq!(cert.unproven_obligations, 2);
+        for analysis in &cert.functions {
+            assert_eq!(analysis.unproven_count(), 1, "{}", analysis.name);
+            assert!(analysis.obligations.iter().any(|obligation| {
+                obligation.kind == ObligationKind::DivByZero
+                    && obligation.status == ProofStatus::Discharged
+            }));
+            assert!(analysis.obligations.iter().any(|obligation| {
+                obligation.kind == ObligationKind::DivOverflow
+                    && matches!(&obligation.status, ProofStatus::Unproven { reason } if reason.contains("MIN"))
+            }));
+            assert!(!analysis
+                .obligations
+                .iter()
+                .any(|obligation| obligation.kind == ObligationKind::SignedArithmetic));
+            assert!(analysis.synthesized_ensures.is_empty());
+        }
+    }
+
+    #[test]
+    fn signed_min_negation_overflows() {
+        let function = test_function(
+            "negate_min",
+            vec![],
+            Type::i64(),
+            vec![
+                Stmt::Let {
+                    name: "x".to_string(),
+                    mutable: false,
+                    ty: Some(Type::i64()),
+                    value: Expr::Literal(Literal::Unsigned(1u128 << 63)),
+                },
+                Stmt::TailExpr(Expr::Unary {
+                    op: UnaryOperator::Negate,
+                    operand: Box::new(Expr::Var("x".to_string())),
+                }),
+            ],
+        );
+        let mut module = Module { name: "signed_neg".to_string(), ..Default::default() };
+        module.functions.push(function);
+
+        let cert = analyze_module(&module);
+        let analysis = &cert.functions[0];
+        assert_eq!(analysis.discharged_count(), 0);
+        assert_eq!(analysis.unproven_count(), 1);
+        assert!(analysis.obligations.iter().any(|obligation| {
+            obligation.kind == ObligationKind::NegOverflow
+                && matches!(&obligation.status, ProofStatus::Unproven { .. })
+        }));
+        assert!(!analysis
+            .obligations
+            .iter()
+            .any(|obligation| obligation.kind == ObligationKind::SignedArithmetic));
+        assert_eq!(ObligationKind::NegOverflow.to_string(), "no_neg_overflow");
+    }
+
+    #[test]
+    fn signed_shift_is_fail_closed_with_single_marker() {
+        let function = test_function(
+            "shift_signed",
+            vec![
+                test_parameter(0, "value", Type::i64()),
+                test_parameter(1, "amount", Type::u64()),
+            ],
+            Type::i64(),
+            vec![Stmt::TailExpr(Expr::Binary {
+                op: BinaryOperator::ShiftRight,
+                left: Box::new(Expr::Var("value".to_string())),
+                right: Box::new(Expr::Var("amount".to_string())),
+                overflow: OverflowBehavior::Panic,
+            })],
+        );
+        let mut module = Module { name: "signed_shift".to_string(), ..Default::default() };
+        module.functions.push(function);
+
+        let cert = analyze_module(&module);
+        let analysis = &cert.functions[0];
+        assert_eq!(
+            analysis
+                .obligations
+                .iter()
+                .filter(|obligation| obligation.kind == ObligationKind::SignedArithmetic)
+                .count(),
+            1
+        );
+        assert_eq!(analysis.unproven_count(), 1);
+        assert!(analysis.synthesized_ensures.is_empty());
+    }
+
+    #[test]
+    fn signed_untyped_field_is_fail_closed_with_single_marker() {
+        let function = test_function(
+            "signed_field",
+            vec![test_parameter(0, "state", Type::u64())],
+            Type::i64(),
+            vec![Stmt::TailExpr(Expr::Binary {
+                op: BinaryOperator::Add,
+                left: Box::new(Expr::Field {
+                    base: Box::new(Expr::Var("state".to_string())),
+                    field: "value".to_string(),
+                }),
+                right: Box::new(Expr::Literal(Literal::Unsigned(1))),
+                overflow: OverflowBehavior::Panic,
+            })],
+        );
+        let mut module = Module { name: "signed_field".to_string(), ..Default::default() };
+        module.functions.push(function);
+
+        let cert = analyze_module(&module);
+        let analysis = &cert.functions[0];
+        assert_eq!(analysis.obligations.len(), 1);
+        assert_eq!(
+            analysis
+                .obligations
+                .iter()
+                .filter(|obligation| obligation.kind == ObligationKind::SignedArithmetic)
+                .count(),
+            1
+        );
+        assert!(matches!(
+            &analysis.obligations[0].status,
+            ProofStatus::Unproven { reason } if reason == SIGNED_UNSUPPORTED_REASON
+        ));
+        assert!(analysis.synthesized_ensures.is_empty());
     }
 
     #[test]
@@ -3114,15 +4459,14 @@ mod tests {
         let analysis = &cert.functions[0];
         assert_eq!(analysis.discharged_count(), 0);
         assert_eq!(analysis.unproven_count(), 1);
-        assert!(analysis
-            .obligations
-            .iter()
-            .any(|obligation| obligation.kind == ObligationKind::SignedArithmetic));
+        assert!(analysis.obligations.iter().any(|obligation| {
+            obligation.kind == ObligationKind::DivByZero
+                && matches!(&obligation.status, ProofStatus::Unproven { .. })
+        }));
         assert!(!analysis
             .obligations
             .iter()
-            .any(|obligation| obligation.kind == ObligationKind::DivByZero));
-        assert!(analysis.synthesized_ensures.is_empty());
+            .any(|obligation| obligation.kind == ObligationKind::SignedArithmetic));
     }
 
     #[test]
@@ -3258,5 +4602,110 @@ mod tests {
             obligation.kind == ObligationKind::DivByZero
                 && obligation.status == ProofStatus::Discharged
         }));
+    }
+
+    #[test]
+    fn call_site_checks_callee_preconditions() {
+        let mut callee = test_function(
+            "divide",
+            vec![
+                test_parameter(0, "x", Type::u64()),
+                test_parameter(1, "d", Type::u64()),
+            ],
+            Type::u64(),
+            vec![Stmt::TailExpr(Expr::Binary {
+                op: BinaryOperator::Divide,
+                left: Box::new(Expr::Var("x".to_string())),
+                right: Box::new(Expr::Var("d".to_string())),
+                overflow: OverflowBehavior::Panic,
+            })],
+        );
+        callee.contracts.requires.push(rb_ir::ContractClause {
+            name: Some("nonzero".to_string()),
+            expression: "d ≢ 0".to_string(),
+        });
+        let caller_with_zero = test_function(
+            "caller_with_zero",
+            vec![test_parameter(0, "x", Type::u64())],
+            Type::u64(),
+            vec![Stmt::TailExpr(Expr::Call {
+                callee: "divide".to_string(),
+                type_args: vec![],
+                args: vec![
+                    Expr::Var("x".to_string()),
+                    Expr::Literal(Literal::Unsigned(0)),
+                ],
+            })],
+        );
+        let caller_with_five = test_function(
+            "caller_with_five",
+            vec![test_parameter(0, "x", Type::u64())],
+            Type::u64(),
+            vec![Stmt::TailExpr(Expr::Call {
+                callee: "divide".to_string(),
+                type_args: vec![],
+                args: vec![
+                    Expr::Var("x".to_string()),
+                    Expr::Literal(Literal::Unsigned(5)),
+                ],
+            })],
+        );
+        let mut module = Module {
+            name: "call_preconditions".to_string(),
+            ..Default::default()
+        };
+        module.functions.push(callee);
+        module.functions.push(caller_with_zero);
+        module.functions.push(caller_with_five);
+
+        let cert = analyze_module(&module);
+        let zero = cert
+            .functions
+            .iter()
+            .find(|function| function.name == "caller_with_zero")
+            .expect("caller_with_zero analysis");
+        assert!(zero.obligations.iter().any(|obligation| {
+            obligation.kind == ObligationKind::CallPrecondition
+                && matches!(obligation.status, ProofStatus::Unproven { .. })
+        }));
+        let five = cert
+            .functions
+            .iter()
+            .find(|function| function.name == "caller_with_five")
+            .expect("caller_with_five analysis");
+        assert!(five.obligations.iter().any(|obligation| {
+            obligation.kind == ObligationKind::CallPrecondition
+                && obligation.status == ProofStatus::Discharged
+        }));
+    }
+
+    #[test]
+    fn while_let_control_flow_is_flagged_unsupported() {
+        let function = test_function(
+            "drain",
+            vec![test_parameter(0, "x", Type::u64())],
+            Type::u64(),
+            vec![
+                Stmt::WhileLet {
+                    pattern: Pattern::Literal(Literal::Unsigned(0)),
+                    expr: Expr::Var("x".to_string()),
+                    body: vec![Stmt::Break],
+                },
+                Stmt::TailExpr(Expr::Literal(Literal::Unsigned(0))),
+            ],
+        );
+        let mut module = Module {
+            name: "while_let".to_string(),
+            ..Default::default()
+        };
+        module.functions.push(function);
+
+        let cert = analyze_module(&module);
+        let analysis = &cert.functions[0];
+        assert!(analysis.obligations.iter().any(|obligation| {
+            obligation.kind == ObligationKind::UnsupportedControlFlow
+                && matches!(obligation.status, ProofStatus::Unproven { .. })
+        }));
+        assert!(analysis.synthesized_ensures.is_empty());
     }
 }

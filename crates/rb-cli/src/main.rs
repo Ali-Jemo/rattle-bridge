@@ -39,9 +39,9 @@ fn print_usage() {
          USAGE:\n\
          \x20 rbridge convert         <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize] [--fold-consts] [--synth-contracts] [--cache <dir>]\n\
          \x20 rbridge convert-project <cargo_dir>       [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let] [--monomorphize]\n\
-         \x20 rbridge prove           <file.rs|file.rt> [--json] (Run Abstract-Interpretation Prover & SHA-256 Certificate)\n\
+         \x20 rbridge prove           <file.rs|file.rt> [--json] [--strict] (Run Abstract-Interpretation Prover & SHA-256 Certificate)\n\
          \x20 rbridge bench           (Benchmark Formal Prover + Differential Verifier across all workspace examples)\n\
-         \x20 rbridge verify          <file.rs|file.rt> (Run Bidirectional Differential Execution Verifier)\n\
+         \x20 rbridge verify          <file.rs|file.rt> [--json] (Run Bidirectional Differential Execution Verifier)\n\
          \x20 rbridge inspect         <file.rs|file.rt>\n\
          \x20 rbridge audit           <file.rs|file.rt> [--caps <capabilities.toml>]\n\
          \x20 rbridge init            <dir>\n\
@@ -53,9 +53,9 @@ fn print_command_usage(command: &str) {
     let usage = match command {
         "convert" => "usage: rbridge convert <file.rs|file.rt> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let|--no-lower-if-let] [--monomorphize] [--fold-consts|--no-fold-consts] [--synth-contracts] [--no-lower-packed] [--no-lower-unions] [--no-lower-static-mut] [--cache <dir>]",
         "convert-project" => "usage: rbridge convert-project <cargo_dir> [--to rattle|rust] [--dialect rust|rattle] [--out <dir>] [--dce] [--lower-try] [--lower-if-let|--no-lower-if-let] [--monomorphize] [--fold-consts|--no-fold-consts] [--no-lower-packed] [--no-lower-unions] [--no-lower-static-mut]",
-        "prove" => "usage: rbridge prove <file.rs|file.rt> [--json]",
+        "prove" => "usage: rbridge prove <file.rs|file.rt> [--json] [--strict]",
         "bench" => "usage: rbridge bench",
-        "verify" => "usage: rbridge verify <file.rs|file.rt>",
+        "verify" => "usage: rbridge verify <file.rs|file.rt> [--json]",
         "inspect" => "usage: rbridge inspect <file.rs|file.rt>",
         "audit" => "usage: rbridge audit <file.rs|file.rt> [--caps <capabilities.toml>]",
         "init" => "usage: rbridge init <dir>",
@@ -267,7 +267,7 @@ fn cmd_bench() -> BridgeResult<()> {
     Ok(())
 }
 
-fn cmd_prove(path: &Path, as_json: bool) -> BridgeResult<()> {
+fn cmd_prove(path: &Path, as_json: bool, strict: bool) -> BridgeResult<()> {
     let frontend = select_frontend(path);
     let mut module = frontend.analyze_file(path)?;
     let _ = rb_core::CompilerPass::run(&TypeResolutionPass, &mut module);
@@ -278,10 +278,16 @@ fn cmd_prove(path: &Path, as_json: bool) -> BridgeResult<()> {
     } else {
         println!("{}", cert.format_summary());
     }
+    if strict && cert.unproven_obligations > 0 {
+        return Err(BridgeError::new(format!(
+            "strict proving failed: {} unproven obligation(s)",
+            cert.unproven_obligations
+        )));
+    }
     Ok(())
 }
 
-fn cmd_verify(path: &Path) -> BridgeResult<()> {
+fn cmd_verify(path: &Path, as_json: bool) -> BridgeResult<()> {
     let source = fs::read_to_string(path)
         .map_err(|e| BridgeError::new(format!("failed to read {}: {e}", path.display())))?;
     let mod_name = path
@@ -294,7 +300,11 @@ fn cmd_verify(path: &Path) -> BridgeResult<()> {
     } else {
         differential_verify_rust_to_rattle(mod_name, &source)?
     };
-    println!("{}", report.format_summary());
+    if as_json {
+        println!("{}", report.to_json());
+    } else {
+        println!("{}", report.format_summary());
+    }
     if !report.is_success() {
         return Err(BridgeError::new(format!(
             "differential verification did not pass: {} ({} verified, {} unsupported functions; {} supported, {} unsupported vectors; {} mismatches)",
@@ -583,25 +593,27 @@ fn run() -> BridgeResult<()> {
                 print_command_usage("prove");
                 return Ok(());
             }
-            validate_args(&args[2..], &[], &["--json"], 0)?;
+            validate_args(&args[2..], &[], &["--json", "--strict"], 0)?;
             let file = args
                 .get(1)
-                .ok_or_else(|| BridgeError::new("usage: rbridge prove <file.rs|file.rt> [--json]"))?;
+                .ok_or_else(|| BridgeError::new("usage: rbridge prove <file.rs|file.rt> [--json] [--strict]"))?;
             ensure_nonempty_input(Path::new(file))?;
             let as_json = args.iter().skip(2).any(|a| a == "--json");
-            cmd_prove(Path::new(file), as_json)
+            let strict = args.iter().skip(2).any(|a| a == "--strict");
+            cmd_prove(Path::new(file), as_json, strict)
         }
         "verify" => {
             if wants_help(&args[1..]) {
                 print_command_usage("verify");
                 return Ok(());
             }
-            validate_args(&args[2..], &[], &[], 0)?;
+            validate_args(&args[2..], &[], &["--json"], 0)?;
             let file = args
                 .get(1)
                 .ok_or_else(|| BridgeError::new("usage: rbridge verify <file.rs>"))?;
             ensure_nonempty_input(Path::new(file))?;
-            cmd_verify(Path::new(file))
+            let as_json = args.iter().skip(2).any(|a| a == "--json");
+            cmd_verify(Path::new(file), as_json)
         }
         "convert" => {
             if wants_help(&args[1..]) {

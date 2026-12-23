@@ -382,3 +382,46 @@ fn zika_rust_rattle_rust_round_trip_compiles_with_warnings_denied() {
     assert_success("rustc round-trip compilation", &compile);
     assert!(rlib.is_file(), "rustc did not emit {}", rlib.display());
 }
+
+#[test]
+fn strict_prove_exits_nonzero_on_unproven_obligations() {
+    let lenient = rbridge([
+        "prove",
+        "examples/kernel-allocator/src/lib.rs",
+    ]);
+    assert_success("lenient prove", &lenient);
+
+    let strict = rbridge([
+        "prove",
+        "examples/kernel-allocator/src/lib.rs",
+        "--strict",
+    ]);
+    assert!(
+        !strict.status.success(),
+        "strict prove should fail when obligations are unproven\n{}",
+        diagnostic("strict prove", &strict)
+    );
+
+    let fully_proved = rbridge([
+        "prove",
+        "examples/verified-page-table/src/lib.rs",
+        "--strict",
+    ]);
+    assert_success("strict prove on fully discharged example", &fully_proved);
+}
+
+#[test]
+fn verify_json_emits_machine_readable_report() {
+    let output = rbridge([
+        "verify",
+        "examples/kernel-allocator/src/lib.rs",
+        "--json",
+    ]);
+    assert_success("verify --json", &output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with('{'), "expected JSON object, got: {stdout}");
+    assert!(stdout.contains("\"verdict\":\"EQUIVALENT (PASS)\""));
+    assert!(stdout.contains("\"mismatches\":0"));
+    assert!(stdout.contains("\"functions_verified\":"));
+    assert!(stdout.trim_end().ends_with('}'));
+}

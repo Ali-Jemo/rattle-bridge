@@ -736,6 +736,35 @@ impl DifferentialReport {
         self.is_pass()
     }
 
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"schema_version\":1");
+        out.push_str(&format!(
+            ",\"module\":\"{}\",\"verdict\":\"{}\"",
+            json_escape(&self.module_name),
+            self.verdict.label()
+        ));
+        out.push_str(&format!(
+            ",\"candidate_functions\":{},\"functions_verified\":{},\"unsupported_functions\":{}",
+            self.candidate_functions, self.functions_verified, self.unsupported_functions
+        ));
+        out.push_str(&format!(
+            ",\"total_vectors\":{},\"supported_vectors\":{},\"unsupported_vectors\":{},\"adversarial_vectors\":{}",
+            self.total_vectors,
+            self.supported_vectors,
+            self.unsupported_vectors,
+            self.adversarial_vectors
+        ));
+        out.push_str(&format!(
+            ",\"mismatches\":{},\"discharged_obligations\":{},\"total_obligations\":{},\"sha256\":\"{}\"}}",
+            self.mismatches,
+            self.discharged_obligations,
+            self.total_obligations,
+            self.certificate_sha256
+        ));
+        out
+    }
+
     pub fn format_summary(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!("RattleBridge Differential Verification — `{}`\n", self.module_name));
@@ -763,6 +792,22 @@ impl DifferentialReport {
         }
         out
     }
+}
+
+fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn is_scalar_type(ty: &Type) -> bool {

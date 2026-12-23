@@ -85,11 +85,14 @@ Unifying it behind a `PipelineSpec` is a roadmap item.
 
 ### Representation-lowering caveat
 
-Packed-struct, union, and `static mut` passes rewrite definitions (for example, a packed struct
-becomes a `raw` byte array plus accessors). Use-site rewriting is not complete. Until it is,
-prefer the `--no-lower-packed`, `--no-lower-unions`, and `--no-lower-static-mut` escape hatches
-for code that accesses those items. This is tracked as the top roadmap item after signed
-analysis.
+Packed-struct lowering is use-site aware: field reads/writes and literals are rewritten to the
+generated LE accessors, and ambiguous receivers fail with a diagnostic. Structs with fixed-size
+fields still keep the raw byte layout; array/non-integer fields keep their bytes but expose no
+accessor and are rejected at access sites.
+
+Union and `static mut` passes still rewrite definitions more than every use site. Prefer the
+`--no-lower-unions` and `--no-lower-static-mut` escape hatches for access-heavy code until those
+rewrites are complete.
 
 ---
 
@@ -110,15 +113,20 @@ bounds, alignment, and signed-arithmetic support. Obligations are `Discharged` o
 digest covers function tactics, obligations and statuses, counterexamples, synthesized ensures,
 and loop invariants.
 
-**Signed-code policy.** Signed interval refinement is not implemented across the evaluator.
-Functions involving signed integers therefore fail closed:
+**Signed-code policy.** Signed `add`/`sub`/`mul`/`div`/`rem` and unary negation are analyzed with
+`IntervalS`; results are discharged only when the full signed range fits. Signed comparisons are
+not refined through unsigned guards. Signed fields, method calls, and shifts that cannot be typed
+remain fail closed with a `signed_arithmetic_unsupported` obligation, and their `ensures` are
+suppressed. The differential verifier still treats signed scalar functions as unsupported.
 
-- arithmetic obligations are never reported as discharged under the unsigned model,
-- one `signed_arithmetic_unsupported` obligation is added per signed function,
-- unsigned-derived `ensures` are suppressed for those functions.
+**Call preconditions.** Callee `requires` clauses are checked at each call site against the
+argument intervals. A clause that is provably satisfied marks the call obligation discharged; a
+potentially violated clause becomes `Unproven { call_precondition }` with a counterexample.
+Unsatisfied preconditions are no longer silently assumed.
 
-This trades precision for soundness. Implementing signed transfer functions and signed guard
-refinement is a roadmap item.
+**Control-flow policy.** `while` and `for` loops are analyzed with widening/narrowing.
+`loop` and `while let` semantics are not modeled; functions containing them receive an
+`unsupported_control_flow` obligation and do not receive synthesized postconditions.
 
 ### Differential verification (`rb-verifier`)
 
@@ -174,7 +182,7 @@ diagnostic.
 
 | Layer | Location | Current coverage |
 |---|---|---|
-| Unit / crate invariants | `#[cfg(test)]` modules | 58 workspace tests |
+| Unit / crate invariants | `#[cfg(test)]` modules | 74 workspace tests |
 | CLI integration matrix | `crates/rb-cli/tests/cli_matrix.rs` | proofs, conversions, determinism, round-trip, errors |
 | Parser robustness | `crates/rb-rust-frontend/tests/fuzz_smoke.rs` | 2,000 token-soup + 512 structured mutations per frontend |
 | Differential verification | `rb-verifier` unit tests + CLI | 7 examples, 0 mismatches |
@@ -190,21 +198,19 @@ Tests must not depend on the network. Use unique temporary directories for gener
 
 Ordered by correctness impact:
 
-1. **Signed interval semantics.** Replace the fail-closed guard with signed-valued transfer
-   functions and signed guard refinement.
-2. **Use-site-aware representation lowering.** Rewrite field/static reads, writes, and
-   initializers for packed structs, unions, and `static mut`; otherwise reject with a precise
-   diagnostic.
-3. **Call-site precondition checking.** Callee `requires` clauses are currently assumed. Check
-   them against argument abstract values or propagate callee obligations.
-4. **Local/aggregate coverage.** Extend array-bound, alignment, and pointer-safety reasoning to
-   aggregates beyond the current scalar/local cases.
-5. **Unified pipeline and artifact-bound certificates.** Share one pass plan across CLI, Cargo,
+1. **Complete signed semantics.** Add signed shift/field/method typing, signed guard refinement,
+   and signed differential-verifier support.
+2. **Union and `static mut` use-site rewriting.** Finish read/write/initializer rewriting so those
+   representations are as safe as packed structs.
+3. **Loop and aggregate precision.** Model `loop` / `while let` and pattern bindings, then extend
+   array-bound, alignment, and pointer-safety reasoning to aggregates beyond the current scalar
+   and local cases.
+4. **Unified pipeline and artifact-bound certificates.** Share one pass plan across CLI, Cargo,
    WASM, and verification; bind certificates to source, IR, pass plan, and emitted artifacts.
-6. **Attribute fidelity.** `#[link_section]`, `#[used]`, `#[repr(align(N))]`, and `#[inline]`
+5. **Attribute fidelity.** `#[link_section]`, `#[used]`, `#[repr(align(N))]`, and `#[inline]`
    are parsed but not preserved; kernel code should either retain them or receive a clear
    diagnostic.
-7. **Cache-key completeness.** Analysis and conversion caches should include constants,
+6. **Cache-key completeness.** Analysis and conversion caches should include constants,
    included-file contents, signatures, and module context.
 
 ---

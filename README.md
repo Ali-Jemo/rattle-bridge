@@ -8,7 +8,7 @@
 [![Rust](https://img.shields.io/badge/rust-stable%201.97%2B-orange)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-58%20Rust%20%C2%B7%2024%20Lab%20%C2%B7%2010%20WASM-success)](#verification-status)
+[![Tests](https://img.shields.io/badge/tests-74%20Rust%20%C2%B7%2024%20Lab%20%C2%B7%2010%20WASM-success)](#verification-status)
 
 [Quick start](#quick-start) · [How it works](#how-it-works) · [CLI reference](#cli-reference) · [Verification](#verification-status) · [Architecture](docs/ARCHITECTURE.md) · [Limitations](#scope--limitations)
 
@@ -88,7 +88,7 @@ cd rattle-bridge
 ```
 
 ```bash
-# 58 Rust unit/E2E tests across 13 crates (zero warnings)
+# 74 Rust unit/E2E tests across 13 crates (zero warnings)
 cargo test --workspace --all-targets
 
 # WebAssembly engine + interactive Lab suites
@@ -190,7 +190,12 @@ pipeline, and emit a Rattle crate:
 
 Supported constructs include const-generic arrays, `unsafe` blocks and raw pointers, tuple structs,
 `type` aliases, `extern "C" fn`, `#[no_mangle]`, `if let` / `while let`, `for &x`, turbofish,
-packed structs, unions, `static mut`, `#[repr(C)]` enums, `include_bytes!`, and `?`.
+packed structs (reads, writes, and construction rewritten to LE accessors), unions, `static mut`,
+`#[repr(C)]` enums, `include_bytes!`, and `?`.
+
+> Union and `static mut` lowering currently rewrites definitions but not every use site. For
+> access-heavy code, prefer `--no-lower-unions` / `--no-lower-static-mut` until use-site rewriting
+> lands.
 
 ---
 
@@ -215,6 +220,8 @@ Rust:
   alignment propagation.
 - Discharges overflow, underflow, division-by-zero, shift, array-bounds, and alignment obligations.
 - Synthesizes `ensures` postconditions and loop invariants; injects proven postconditions into `.rt`.
+- Checks callee `requires` clauses at call sites against argument ranges and emits counterexamples
+  when they may be violated.
 - Reports concrete counterexamples for unproven obligations.
 - Emits deterministic SHA-256 certificates whose digest covers function tactics, obligations,
   counterexamples, synthesized postconditions, and loop invariants.
@@ -289,8 +296,8 @@ Tested on a 4-core Linux container with stable Rust 1.97, nightly Rust 1.98, and
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace | `cargo test --workspace --all-targets` | **58/58 pass**, 0 warnings |
-| CLI matrix + parser fuzz | `crates/*/tests/` | 13 integration/fuzz tests |
+| Rust workspace | `cargo test --workspace --all-targets` | **74/74 pass**, 0 warnings |
+| CLI matrix + parser fuzz | `crates/*/tests/` | 15 integration/fuzz tests |
 | Interactive Lab | `node lab/test_suite.js` | **24/24 pass** |
 | WASM engine | `node lab/test_wasm.js` | **10/10 pass** |
 | Example proofs | `rbridge prove` on all 7 examples | PASS |
@@ -313,7 +320,7 @@ Release profile with fat LTO, measured on the environment above:
 | Turbo warm pass (7 examples) | 2.4–4.9 ms · ~90K–147K lines/sec |
 | Cold full pipeline (361 vectors) | 15–56 ms |
 | Native CLI binary | 1.4 MB |
-| WASM engine | 687 KB |
+| WASM engine | 760 KB |
 
 Numbers vary with CPU, cache state, and input size. Reproduce with:
 
@@ -357,9 +364,12 @@ the browser Lab from `lab/`.
   compilation depends on the external Rattle + AnTT toolchain.
 - **Static analysis is conservative.** Unproven obligations are reported with counterexamples and
   complement, rather than replace, differential testing.
-- **Signed arithmetic is fail-closed.** Signed functions receive a
-  `signed_arithmetic_unsupported` obligation and are not verified until signed interval semantics
-  land. Unsupported functions produce `PARTIAL` or `INCONCLUSIVE`, never a false `PASS`.
+- **Signed arithmetic uses signed intervals.** `IntervalS` drives add/sub/mul/div/rem/neg
+  obligations and signed postconditions. Signed fields, method calls, or shifts that cannot be
+  typed remain fail-closed with a `signed_arithmetic_unsupported` obligation. Unsupported
+  functions produce `PARTIAL` or `INCONCLUSIVE`, never a false `PASS`.
+- **Some control flow is fail-closed.** `loop` and `while let` bodies are guarded with an
+  `unsupported_control_flow` obligation; their postconditions are not synthesized.
 - **Prebuilt WASM.** Rebuild `lab/rattle_bridge.wasm` after changing compiler crates; the browser
   Lab does not compile Rust on demand.
 - **Performance is hardware-dependent.** Use `rbridge bench` on your target rather than relying on
